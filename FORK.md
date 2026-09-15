@@ -125,3 +125,11 @@ Run the disposable integration check with:
 blender --background --factory-startup --python-exit-code 1 \
   --python tests/blender_viewport_smoke.py
 ```
+
+## Biomolecular benchmark
+
+The [ChimeraX-inspired workflow suite](benchmarks/biomolecular/README.md) runs
+presentation checks through MCP in an isolated Blender instance. Its
+[evaluation](benchmarks/biomolecular/evaluation.md) distinguishes measured tool
+passes from molecular workflows requiring adapters and independent scientific
+validation. It does not claim ChimeraX-equivalent surface or analysis results.

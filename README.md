@@ -37,6 +37,13 @@ camera, colour and render tools, viewport navigation and connection recovery.
 See [fork defaults and skill discovery](FORK.md) before using the upstream
 installation commands below with this fork.
 
+## Biomolecular workflow benchmark
+
+The [ChimeraX-inspired benchmark](benchmarks/biomolecular/README.md) evaluates
+presentation tools against a prepared molecular scene and records separate
+molecular capability gaps. See its [measured evaluation](benchmarks/biomolecular/evaluation.md)
+for the supported workflows and proposed molecular adapter boundary.
+
 ## Quickstart
 
 Three steps: install `uv`, point your MCP client at the server, install the Blender addon.

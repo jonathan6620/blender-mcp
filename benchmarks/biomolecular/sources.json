@@ -1,0 +1,56 @@
+{
+  "quickstart": {
+    "url": "https://www.cgl.ucsf.edu/chimerax/docs/quickstart/index.html",
+    "bytes": 17014,
+    "sha256": "87b9015bda289cf6394879fe485f4ed8745146aff2e3da2cd34a8fb38e7fb277",
+    "retrieved": "2026-09-15"
+  },
+  "binding_sites": {
+    "url": "https://www.cgl.ucsf.edu/chimerax/docs/user/tutorials/binding-sites.html",
+    "bytes": 41553,
+    "sha256": "42c4041300f5d0475ae682adff70bccc5c251d5e68d50301595badb475b51ca3",
+    "retrieved": "2026-09-15"
+  },
+  "surface": {
+    "url": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/surface.html",
+    "bytes": 33390,
+    "sha256": "a54eb238c1443dee6596ba5f787d187c75f38a3695434677cb124101b68bffb5",
+    "retrieved": "2026-09-15"
+  },
+  "color": {
+    "url": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/color.html",
+    "bytes": 63906,
+    "sha256": "cfd5aff231f6fed693d30cee8f7e8193041c409c0cb3692bb18c94b897ea0fc4",
+    "retrieved": "2026-09-15"
+  },
+  "matchmaker": {
+    "url": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/matchmaker.html",
+    "bytes": 22223,
+    "sha256": "a39ec258eb7730defa0c0b237f25d78be9f92795a920ef9a8f63f52458f37ef3",
+    "retrieved": "2026-09-15"
+  },
+  "hbonds": {
+    "url": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/hbonds.html",
+    "bytes": 24480,
+    "sha256": "c06125089df0a072287c3e4cab80219f4058051141497183ef6ffa8e4c10c5c7",
+    "retrieved": "2026-09-15"
+  },
+  "volume": {
+    "url": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/volume.html",
+    "bytes": 142609,
+    "sha256": "77a2c5b8ec851dd20e01e104aadf5be90f1eedd64542773b47e817cd33a8877f",
+    "retrieved": "2026-09-15"
+  },
+  "movie": {
+    "url": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/movie.html",
+    "bytes": 14826,
+    "sha256": "cee20401ab92aaca5cbd37b80b944b09ba38dc795cea4dbbd072cdc3d9a4ca6d",
+    "retrieved": "2026-09-15"
+  },
+  "view": {
+    "url": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/view.html",
+    "bytes": 14163,
+    "sha256": "9cc89a440a62d7abb69508100508dd35191d90b09f7f52d63a67f3f3002dc65c",
+    "retrieved": "2026-09-15"
+  }
+}

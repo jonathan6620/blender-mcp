@@ -21,3 +21,6 @@ local_tests/
 supabase/
 
 scripts/
+
+# Generated benchmark scenes, renders and transport logs
+benchmarks/artifacts/

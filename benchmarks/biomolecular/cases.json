@@ -1,0 +1,182 @@
+{
+  "schema_version": 1,
+  "scope": "ChimeraX-inspired workflow coverage, not a pixel-equivalence or full ChimeraX regression suite",
+  "cases": [
+    {
+      "id": "scene_inventory",
+      "title": "Inspect molecular display objects",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/quickstart/index.html",
+      "mode": "execute",
+      "required_tools": [
+        "get_scene_info",
+        "get_object_info"
+      ],
+      "acceptance": "Find both prepared FGFR4/mb7 meshes with nonempty geometry; this is object inspection, not an atom inventory.",
+      "recommended_owner": "blender-mcp"
+    },
+    {
+      "id": "molecular_palette",
+      "title": "Set receptor surface colour",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/color.html",
+      "mode": "execute",
+      "required_tools": [
+        "get_materials",
+        "set_material_color"
+      ],
+      "acceptance": "Verify the selected material input equals the independently calculated linear conversion of the requested sRGB triple.",
+      "recommended_owner": "blender-mcp"
+    },
+    {
+      "id": "residue_gradient",
+      "title": "Colour cartoon by a numeric residue attribute",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/color.html",
+      "mode": "execute",
+      "required_tools": [
+        "set_attribute_gradient"
+      ],
+      "acceptance": "Verify every vertex colour against an independent piecewise-linear sRGB ramp and confirm mesh positions are unchanged. The numeric residue attribute is fixture-provided.",
+      "recommended_owner": "blender-mcp"
+    },
+    {
+      "id": "named_camera",
+      "title": "Save and restore a named camera",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/view.html",
+      "mode": "execute",
+      "required_tools": [
+        "get_camera",
+        "set_camera",
+        "camera_view"
+      ],
+      "acceptance": "Restore world matrix and orthographic scale within 1e-5. Only camera state is tested; ChimeraX also restores model positions.",
+      "recommended_owner": "blender-mcp"
+    },
+    {
+      "id": "camera_framing",
+      "title": "Fit the receptor/binder in the render camera",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/view.html",
+      "mode": "execute",
+      "required_tools": [
+        "frame_objects"
+      ],
+      "acceptance": "All mesh world-bound corners project inside the image and in front of the orthographic camera; preserve mesh positions.",
+      "recommended_owner": "blender-mcp"
+    },
+    {
+      "id": "free_orbit",
+      "title": "Centre an interactive molecular view",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/view.html",
+      "mode": "execute",
+      "required_tools": [
+        "get_viewport",
+        "set_viewport",
+        "frame_viewport"
+      ],
+      "acceptance": "Pivot equals the joint world-bound centre, view is orthographic, render camera matrix and object selection remain unchanged.",
+      "recommended_owner": "blender-mcp"
+    },
+    {
+      "id": "render_retrieve",
+      "title": "Render and retrieve a publication still",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/quickstart/index.html",
+      "mode": "execute",
+      "required_tools": [
+        "start_render",
+        "get_render_job",
+        "get_render_image",
+        "remove_render_job"
+      ],
+      "acceptance": "Complete a PNG render, retrieve real MCP image content, verify dimensions and nonempty alpha. Preserve live render settings. Visual quality is reviewed separately.",
+      "recommended_owner": "blender-mcp"
+    },
+    {
+      "id": "atomic_selection",
+      "title": "Import and select atoms",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/quickstart/index.html",
+      "mode": "gap_review",
+      "required_tools": [],
+      "acceptance": "Structure import plus chain/residue/atom expressions must return stable identities, coordinates and counts, including insertion codes.",
+      "recommended_owner": "molecular-adapter"
+    },
+    {
+      "id": "assembly_altloc",
+      "title": "Choose assembly and alternate conformations",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/quickstart/index.html",
+      "mode": "gap_review",
+      "required_tools": [],
+      "acceptance": "Preserve author/label chain IDs, alternate states, assembly transforms and missing-coordinate provenance.",
+      "recommended_owner": "molecular-adapter"
+    },
+    {
+      "id": "representations",
+      "title": "Build molecular representations",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/quickstart/index.html",
+      "mode": "gap_review",
+      "required_tools": [],
+      "acceptance": "Generate cartoons/sticks from atom data, preserving residue mapping and explicit chain breaks. A prebuilt cartoon does not satisfy this case.",
+      "recommended_owner": "molecular-adapter"
+    },
+    {
+      "id": "solvent_excluded_surface",
+      "title": "Compute a solvent-excluded surface",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/surface.html",
+      "mode": "gap_review",
+      "required_tools": [],
+      "acceptance": "Specify probe radius and atomic radii; verify surface geometry against an independent SES reference. Molecular Nodes visual resemblance is insufficient.",
+      "recommended_owner": "molecular-adapter"
+    },
+    {
+      "id": "binding_site_contacts",
+      "title": "Measure ligand contacts",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/user/tutorials/binding-sites.html",
+      "mode": "gap_review",
+      "required_tools": [],
+      "acceptance": "Return stable atom pairs and distances in angstroms for documented cutoffs; distinguish contacts from hydrogen bonds. FGFR is not a ligand fixture.",
+      "recommended_owner": "molecular-adapter"
+    },
+    {
+      "id": "hydrogen_bonds",
+      "title": "Identify hydrogen bonds",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/hbonds.html",
+      "mode": "gap_review",
+      "required_tools": [],
+      "acceptance": "Use declared atom typing, protonation and donor/acceptor geometry; validate pairs against a molecular reference. Distance-only lines do not count.",
+      "recommended_owner": "molecular-adapter"
+    },
+    {
+      "id": "sequence_structure_alignment",
+      "title": "Align structures",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/matchmaker.html",
+      "mode": "gap_review",
+      "required_tools": [],
+      "acceptance": "Report correspondence, sequence/structure method, rigid transform and RMSD; define treatment of gaps and unmatched residues.",
+      "recommended_owner": "molecular-adapter"
+    },
+    {
+      "id": "electrostatic_colouring",
+      "title": "Colour by electrostatic potential",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/user/tutorials/binding-sites.html",
+      "mode": "gap_review",
+      "required_tools": [],
+      "acceptance": "Record charges, preparation, potential method, units and colour range; verify map-to-surface sampling. A generic colour gradient is insufficient.",
+      "recommended_owner": "molecular-adapter"
+    },
+    {
+      "id": "density_maps",
+      "title": "Display and fit density maps",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/volume.html",
+      "mode": "gap_review",
+      "required_tools": [],
+      "acceptance": "Import grid values with origin, voxel spacing and axis order; specify contour units and verify molecular registration.",
+      "recommended_owner": "molecular-adapter"
+    },
+    {
+      "id": "trajectory_movie",
+      "title": "Render molecular motion",
+      "source": "https://www.cgl.ucsf.edu/chimerax/docs/user/commands/movie.html",
+      "mode": "gap_review",
+      "required_tools": [],
+      "acceptance": "Preserve topology, frame/time correspondence and provenance; distinguish MD trajectories from illustrative paths and verify encoded frame count.",
+      "recommended_owner": "molecular-animation"
+    }
+  ]
+}
