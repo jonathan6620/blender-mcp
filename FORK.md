@@ -18,7 +18,7 @@ longer depends on the missing upstream telemetry config module.
 
 ## Typed scene workflow
 
-The fork adds 14 tools, advertised in the add-on capability handshake. The socket
+The fork adds 17 tools, advertised in the add-on capability handshake. The socket
 protocol is unchanged; install **both** server and matching add-on from this
 checkout. Restart/reload the MCP client to refresh its tool list after updating.
 
@@ -107,3 +107,21 @@ Adapted from VinhElysia's skill at commit
 `a23c7fc4ca0a62ee09f3ee1f0edc0cb11191ceb2`. Source attribution and the original MIT
 license are included in the skill directory. The adaptation replaces the source
 implementation's tool names, port assumptions and project-specific game recipes.
+
+## Interactive viewport controls
+
+`get_viewport` inspects the view and returns window/area indices.
+`set_viewport` selects free orbit or a publication camera, sets pivot/orientation,
+and switches shading or overlays. `frame_viewport` centres and fits evaluated
+object bounds for free orbit. All three support explicit window/area targeting.
+They preserve render camera transforms, object selection and global navigation
+preferences. Showing a camera disables camera lock; selecting a named camera is
+local to that viewport. Orbit-around-selection preferences may override a fixed
+pivot during later user navigation.
+
+Run the disposable integration check with:
+
+```sh
+blender --background --factory-startup --python-exit-code 1 \
+  --python tests/blender_viewport_smoke.py
+```

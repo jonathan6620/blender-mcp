@@ -45,7 +45,7 @@ variables or `*_cli` tools from other Blender MCP implementations exist here.
 | Render a still | `start_render`, then `get_render_job`; use `list_render_jobs` to recover a job ID. Retrieve with `get_render_image`. |
 | Stop or clean up rendering | `cancel_render` stops a running child; `remove_render_job` removes a finished job's temporary files and preserves its published image. |
 | Show an image in Blender | `display_image` loads/reloads and fits an image in an Image Editor. An optional area index selects another existing screen area. This displays a 2D image, not an interactive model. |
-| Show or navigate the 3D model | Read [viewport.md](references/viewport.md). This fork currently needs Python for viewport state and navigation preferences. |
+| Show or navigate the 3D model | `get_viewport`, `set_viewport`, `frame_viewport`. These operate on the interactive view without moving the render camera. Read [viewport.md](references/viewport.md) for navigation and preference details. |
 
 Material edits affect every object sharing the material. Attribute edits affect
 all users of the mesh. Inspect sharing when it matters; make a separate copy

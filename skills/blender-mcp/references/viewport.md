@@ -6,11 +6,19 @@ are separate state. `set_camera` and `frame_objects` do not frame free orbit.
 
 ## Inspect before adjusting
 
-Through `execute_blender_code`, inspect the intended window/screen, its VIEW_3D
-or IMAGE_EDITOR areas, the active camera, `region_3d.view_perspective`,
-`view_location`, `view_distance`, `view_rotation`, `space.lock_camera`, and
-navigation preferences. A timer/socket command may not have the same context as
-a mouse operator; select the intended area explicitly.
+Start with `get_viewport`: it returns window/area indices, editor type, view
+mode, world-space pivot, distance, quaternion, camera lock, camera name and
+navigation preferences. Pass window/area indices to target a specific view;
+otherwise the active window's largest 3D/Image Editor area is selected.
+
+Use `set_viewport` for view mode, world-space pivot, distance, quaternion
+(`w,x,y,z`), shading and overlays. It can convert an Image Editor to a 3D area
+and disables camera lock. `frame_viewport` centres and fits evaluated world
+bounds while preserving rotation and selection. It defaults to free orthographic
+viewing. Neither tool moves the render camera or saves global preferences.
+
+Python is needed only for remaining gaps, such as changing navigation
+preferences or scene-light preview toggles. For those operations:
 
 Use `bpy.context.temp_override(area=area, region=region)` for operators that need
 VIEW_3D context, with the area's `WINDOW` region. Prefer direct data access when
@@ -20,19 +28,17 @@ one showing the requested scene.
 
 ## Show the publication camera or free orbit
 
-To show an interactive model where a render image was displayed, change the
-chosen area to `VIEW_3D` and then obtain its new `spaces.active`. For the render
-camera composition, set `space.region_3d.view_perspective = 'CAMERA'`. Keep
-`space.lock_camera = False` unless the user intends viewport navigation to edit
-the camera. Numpad 0 toggles the active camera view with Blender's default keymap.
+Use `set_viewport(view='CAMERA')` to show an interactive model at the render
+camera composition, including when an Image Editor was showing a still. Supply
+`camera_name` to use a local viewport camera without changing the scene's active
+render camera. Camera lock is disabled so orbiting cannot alter the composition. Numpad 0 toggles the active camera view with Blender's default keymap.
 
-For free orbit, set `view_perspective` to `ORTHO` or `PERSP` as appropriate and
-place `view_location` at the centre of the intended object's or group's **world
-bounds**. Imported objects can have their origin far from their visible geometry.
+For free orbit, use `frame_viewport(object_names=[...], view='ORTHO')` (or
+`'PERSP'`) to fit the intended geometry's **world bounds**. Imported objects can have their origin far from their visible geometry.
 Use evaluated bounds for procedural geometry. Preserve the user's current
 orientation and zoom when only recentering is requested. When deliberately
-starting from the publication view, use the camera world rotation quaternion
-for `view_rotation`, then choose a framing distance from the geometry bounds.
+starting from the publication view, read `get_camera`, convert its world rotation to a quaternion and pass it as
+`rotation_quaternion` to `set_viewport`, then use `frame_viewport` for framing.
 
 `frame_objects` changes the render camera; do not call it merely to fix an orbit
 pivot. `bpy.ops.view3d.view_selected()` can frame an existing meaningful selection
@@ -66,7 +72,7 @@ before prescribing alternate shortcuts.
 
 ## Shading and screenshot limitations
 
-Material Preview (`space.shading.type = 'MATERIAL'`) is useful for responsive
+Material Preview (`set_viewport(shading='MATERIAL')`) is useful for responsive
 inspection of attribute colours. `use_scene_lights` and `use_scene_world` select
 the scene's lighting/environment. Rendered mode (`'RENDERED'`) gives engine-based
 feedback but can be slower; adjust preview sampling only when warranted.

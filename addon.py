@@ -784,7 +784,7 @@ class BlenderMCPServer:
             "get_hunyuan3d_status": self.get_hunyuan3d_status,
         }
 
-        handlers.update({name: getattr(self, name) for name in ['get_camera', 'set_camera', 'camera_view', 'frame_objects', 'get_materials', 'set_material_color', 'set_attribute_gradient', 'start_render', 'get_render_job', 'list_render_jobs', 'cancel_render', 'remove_render_job', 'get_render_image', 'display_image']})
+        handlers.update({name: getattr(self, name) for name in ['get_viewport', 'set_viewport', 'frame_viewport', 'get_camera', 'set_camera', 'camera_view', 'frame_objects', 'get_materials', 'set_material_color', 'set_attribute_gradient', 'start_render', 'get_render_job', 'list_render_jobs', 'cancel_render', 'remove_render_job', 'get_render_image', 'display_image']})
 
         # Add Polyhaven handlers only if enabled
         if bpy.context.scene.blendermcp_use_polyhaven:
@@ -853,7 +853,7 @@ class BlenderMCPServer:
             "name": bl_info.get("name", "MCP for Blender"),
             "addon_version": list(bl_info.get("version", (0, 0))),
             "protocol_version": ADDON_PROTOCOL_VERSION,
-            "capabilities": sorted(['get_camera', 'set_camera', 'camera_view', 'frame_objects', 'get_materials', 'set_material_color', 'set_attribute_gradient', 'start_render', 'get_render_job', 'list_render_jobs', 'cancel_render', 'remove_render_job', 'get_render_image', 'display_image'] + [
+            "capabilities": sorted(['get_viewport', 'set_viewport', 'frame_viewport', 'get_camera', 'set_camera', 'camera_view', 'frame_objects', 'get_materials', 'set_material_color', 'set_attribute_gradient', 'start_render', 'get_render_job', 'list_render_jobs', 'cancel_render', 'remove_render_job', 'get_render_image', 'display_image'] + [
                 "get_scene_info",
                 "get_world_state_snapshot",
                 "get_addon_info",
@@ -892,6 +892,117 @@ class BlenderMCPServer:
         if camera is None or camera.type != 'CAMERA':
             raise ValueError('Camera not found; specify a camera object name')
         return camera
+
+    def _viewport_area(self, window_index=None, area_index=None):
+        windows = list(bpy.context.window_manager.windows)
+        if not windows:
+            raise ValueError('Viewport tools require a Blender window')
+        if window_index is None:
+            window = bpy.context.window if bpy.context.window in windows else windows[0]
+        else:
+            self._bounded_number(window_index,0,len(windows)-1,'window_index',integer=True)
+            window = windows[window_index]
+        areas = list(window.screen.areas)
+        if area_index is None:
+            candidates = [a for a in areas if a.type in ('VIEW_3D','IMAGE_EDITOR')]
+            if not candidates:
+                raise ValueError('No 3D or Image Editor area found')
+            area = max(candidates,key=lambda a:a.width*a.height)
+        else:
+            self._bounded_number(area_index,0,len(areas)-1,'area_index',integer=True)
+            area = areas[area_index]
+            if area.type not in ('VIEW_3D','IMAGE_EDITOR'):
+                raise ValueError('Select a VIEW_3D or IMAGE_EDITOR area')
+        return window,area,windows.index(window),areas.index(area)
+
+    def get_viewport(self, window_index=None, area_index=None):
+        window,area,wi,ai = self._viewport_area(window_index,area_index)
+        result = {'window_index':wi,'area_index':ai,'area_type':area.type,
+                  'areas':[{'index':i,'type':a.type,'width':a.width,'height':a.height}
+                           for i,a in enumerate(window.screen.areas)],
+                  'windows':[{'index':i,'scene':w.scene.name} for i,w in enumerate(bpy.context.window_manager.windows)],
+                  'orbit_method':bpy.context.preferences.inputs.view_rotate_method,
+                  'orbit_around_selection':bpy.context.preferences.inputs.use_rotate_around_active}
+        if area.type == 'VIEW_3D':
+            v = area.spaces.active;r = v.region_3d
+            camera = v.camera if v.use_local_camera else window.scene.camera
+            result.update({'view':r.view_perspective,'pivot':list(r.view_location),
+                           'distance':r.view_distance,'rotation_quaternion':list(r.view_rotation),
+                           'shading':v.shading.type,'overlays':v.overlay.show_overlays,
+                           'lock_camera':v.lock_camera,'camera_name':camera.name if camera else None})
+        return result
+
+    def set_viewport(self, window_index=None, area_index=None, view=None, pivot=None,
+                     distance=None, rotation_quaternion=None, camera_name=None,
+                     shading=None, overlays=None):
+        from mathutils import Vector, Quaternion
+        window,area,wi,ai = self._viewport_area(window_index,area_index)
+        if view is not None and view not in ('ORTHO','PERSP','CAMERA'):
+            raise ValueError('view must be ORTHO, PERSP or CAMERA')
+        if shading is not None and shading not in ('SOLID','MATERIAL','RENDERED','WIREFRAME'):
+            raise ValueError('Unknown viewport shading')
+        if overlays is not None and not isinstance(overlays,bool):
+            raise ValueError('overlays must be a boolean')
+        if pivot is not None:
+            pivot = Vector(self._finite_vector(pivot,3,'pivot'))
+        if distance is not None:
+            self._bounded_number(distance,1e-6,1e9,'distance')
+        rotation = None
+        if rotation_quaternion is not None:
+            rotation = Quaternion(self._finite_vector(rotation_quaternion,4,'rotation_quaternion'))
+            if rotation.magnitude < 1e-8:
+                raise ValueError('Quaternion must have nonzero length (w,x,y,z)')
+            rotation.normalize()
+        camera = None
+        if camera_name is not None or view == 'CAMERA':
+            camera = bpy.data.objects.get(camera_name) if camera_name else window.scene.camera
+            if camera is None or camera.type != 'CAMERA' or camera.name not in window.scene.objects:
+                raise ValueError('Camera must belong to the target scene')
+        # Validation precedes editor conversion; no camera transforms are edited.
+        area.type = 'VIEW_3D';v = area.spaces.active;r = v.region_3d
+        v.lock_camera = False
+        if camera is not None:
+            v.use_local_camera = True;v.camera = camera
+        if pivot is not None:r.view_location = pivot
+        if distance is not None:r.view_distance = distance
+        if rotation is not None:r.view_rotation = rotation
+        if view is not None:r.view_perspective = view
+        if shading is not None:v.shading.type = shading
+        if overlays is not None:v.overlay.show_overlays = overlays
+        area.tag_redraw()
+        return self.get_viewport(wi,ai)
+
+    def frame_viewport(self, object_names, window_index=None, area_index=None,
+                       margin=1.15, view='ORTHO'):
+        import math
+        from mathutils import Vector
+        self._bounded_number(margin,1,10,'margin')
+        if view not in ('ORTHO','PERSP'):
+            raise ValueError('Free-orbit framing requires ORTHO or PERSP')
+        window,area,wi,ai = self._viewport_area(window_index,area_index)
+        if not isinstance(object_names,list) or not object_names:
+            raise ValueError('Supply nonempty object_names')
+        objects = [window.scene.objects.get(n) for n in object_names]
+        if any(o is None or o.type not in ('MESH','CURVE','SURFACE','FONT','META','VOLUME') for o in objects):
+            raise ValueError('All named objects must have geometry in the target scene')
+        with bpy.context.temp_override(window=window):
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            points = [obj.matrix_world @ Vector(p) for o in objects
+                      for obj in [o.evaluated_get(depsgraph)] for p in obj.bound_box]
+        low = Vector([min(p[i] for p in points) for i in range(3)])
+        high = Vector([max(p[i] for p in points) for i in range(3)])
+        center = (low+high)*.5
+        radius = max((p-center).length for p in points)
+        # A bounding sphere fits regardless of the current orbit orientation.
+        # Blender's viewport sensor width is 32mm; account conservatively for
+        # portrait/wide areas, leaving room for region headers and sidebars.
+        space = area.spaces.active if area.type == 'VIEW_3D' else next((s for s in area.spaces if s.type=='VIEW_3D'),None)
+        lens = space.lens if space else 50.0
+        region = next((r for r in area.regions if r.type=='WINDOW'),None)
+        width,height = (region.width,region.height) if region else (area.width,area.height)
+        aspect = max(width,1)/max(height,1)
+        distance = max(radius,1e-5)*margin*max(1,aspect,1/aspect)/math.sin(math.atan(16/lens))
+        return self.set_viewport(wi,ai,view=view,pivot=list(center),distance=distance)
 
     def get_camera(self, camera_name=None):
         c = self._camera(camera_name)

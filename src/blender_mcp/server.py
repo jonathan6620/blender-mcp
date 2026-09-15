@@ -152,7 +152,7 @@ class BlenderConnection:
         """Serialize requests. Only known read-only requests may be replayed."""
         readonly = command_type in {
             'ping','get_addon_info','get_scene_info','get_object_info',
-            'get_telemetry_consent','get_camera','get_materials',
+            'get_telemetry_consent','get_camera','get_materials','get_viewport',
             'get_render_job','get_render_image','list_render_jobs',
         } or (command_type == 'camera_view' and (params or {}).get('action') == 'list')
         with self._lock:
@@ -1886,6 +1886,33 @@ async def get_render_image(job_id: str, max_size: int = 1200, user_prompt: str =
 async def display_image(filepath: str, area_index: int | None = None, user_prompt: str = '') -> dict:
     """Display and fit a render/reference image in Blender's Image Editor. Path is on the Blender host. Defaults to the largest 3D/Image area; optional area_index selects an existing screen area."""
     return await asyncio.to_thread(_scene_command, 'display_image', {'filepath':filepath,'area_index':area_index})
+
+
+@mcp.tool()
+async def get_viewport(window_index: int | None = None, area_index: int | None = None,
+                       user_prompt: str = '') -> dict:
+    """Inspect the interactive viewport, window/area indices, orbit pivot, orientation and navigation preferences. Defaults to the active window's largest 3D/Image area."""
+    return await asyncio.to_thread(_scene_command,'get_viewport',{'window_index':window_index,'area_index':area_index})
+
+@mcp.tool()
+async def set_viewport(window_index: int | None = None, area_index: int | None = None,
+                       view: Literal['ORTHO','PERSP','CAMERA'] | None = None,
+                       pivot: list[float] | None = None, distance: float | None = None,
+                       rotation_quaternion: list[float] | None = None, camera_name: str | None = None,
+                       shading: Literal['SOLID','MATERIAL','RENDERED','WIREFRAME'] | None = None,
+                       overlays: bool | None = None, user_prompt: str = '') -> dict:
+    """Show/edit a 3D viewport, including converting an Image Editor. Quaternion order is w,x,y,z; pivot is world space. CAMERA shows the specified or active render camera. Disables camera lock; never moves the render camera or saves global preferences. Omitted view fields are preserved."""
+    return await asyncio.to_thread(_scene_command,'set_viewport',{
+        'window_index':window_index,'area_index':area_index,'view':view,'pivot':pivot,'distance':distance,
+        'rotation_quaternion':rotation_quaternion,'camera_name':camera_name,'shading':shading,'overlays':overlays})
+
+@mcp.tool()
+async def frame_viewport(object_names: list[str], window_index: int | None = None,
+                         area_index: int | None = None, margin: float = 1.15,
+                         view: Literal['ORTHO','PERSP'] = 'ORTHO', user_prompt: str = '') -> dict:
+    """Centre and fit free orbit around evaluated world bounds. Preserves viewport rotation, render camera and object selection. Defaults to orthographic viewing; margin 1–10. Does not change global orbit-around-selection preferences, which can override the pivot during user navigation."""
+    return await asyncio.to_thread(_scene_command,'frame_viewport',{
+        'object_names':object_names,'window_index':window_index,'area_index':area_index,'margin':margin,'view':view})
 
 
 def main():
