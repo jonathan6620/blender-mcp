@@ -443,7 +443,7 @@ def get_blendermcp_addon_preferences(context=None):
     return addon.preferences if addon else None
 
 class BlenderMCPServer:
-    def __init__(self, host='localhost', port=9876):
+    def __init__(self, host='localhost', port=8765):
         self.host = host
         self.port = port
         self.running = False
@@ -565,6 +565,13 @@ class BlenderMCPServer:
 
     def stop(self):
         self.running = False
+        # Do not leave render children running after disabling the add-on.
+        for job_id, job in list(getattr(self, '_render_jobs', {}).items()):
+            if job['state'] == 'running':
+                try:
+                    self.cancel_render(job_id)
+                except Exception as exc:
+                    print(f'BlenderMCP: could not stop render {job_id}: {exc}')
 
         _unregister_edit_capture_handlers()
         get_edit_recorder().drain()
@@ -777,6 +784,8 @@ class BlenderMCPServer:
             "get_hunyuan3d_status": self.get_hunyuan3d_status,
         }
 
+        handlers.update({name: getattr(self, name) for name in ['get_camera', 'set_camera', 'camera_view', 'frame_objects', 'get_materials', 'set_material_color', 'set_attribute_gradient', 'start_render', 'get_render_job', 'list_render_jobs', 'cancel_render', 'remove_render_job', 'get_render_image', 'display_image']})
+
         # Add Polyhaven handlers only if enabled
         if bpy.context.scene.blendermcp_use_polyhaven:
             polyhaven_handlers = {
@@ -844,7 +853,7 @@ class BlenderMCPServer:
             "name": bl_info.get("name", "MCP for Blender"),
             "addon_version": list(bl_info.get("version", (0, 0))),
             "protocol_version": ADDON_PROTOCOL_VERSION,
-            "capabilities": sorted([
+            "capabilities": sorted(['get_camera', 'set_camera', 'camera_view', 'frame_objects', 'get_materials', 'set_material_color', 'set_attribute_gradient', 'start_render', 'get_render_job', 'list_render_jobs', 'cancel_render', 'remove_render_job', 'get_render_image', 'display_image'] + [
                 "get_scene_info",
                 "get_world_state_snapshot",
                 "get_addon_info",
@@ -857,6 +866,354 @@ class BlenderMCPServer:
             ]),
             "blender_version": bpy.app.version_string,
         }
+
+    # Typed scene tools. Kept in the standalone add-on so installation remains
+    # a single file; the packaged copy is checked for equality in tests.
+    @staticmethod
+    def _finite_vector(value, length, label):
+        import math
+        if not isinstance(value, (list, tuple)) or len(value) != length:
+            raise ValueError(f'{label} must contain {length} numbers')
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in value):
+            raise ValueError(f'{label} must contain finite numbers')
+        return list(value)
+
+    @staticmethod
+    def _bounded_number(value, low, high, label, integer=False):
+        import math
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f'{label} must be finite')
+        if not low <= value <= high or (integer and not isinstance(value, int)):
+            raise ValueError(f'{label} must be {"an integer " if integer else ""}between {low} and {high}')
+        return value
+
+    def _camera(self, camera_name=None):
+        camera = bpy.data.objects.get(camera_name) if camera_name else bpy.context.scene.camera
+        if camera is None or camera.type != 'CAMERA':
+            raise ValueError('Camera not found; specify a camera object name')
+        return camera
+
+    def get_camera(self, camera_name=None):
+        c = self._camera(camera_name)
+        return {'name': c.name, 'type': c.data.type,
+                'matrix_world': [list(row) for row in c.matrix_world],
+                'ortho_scale': c.data.ortho_scale, 'lens_mm': c.data.lens,
+                'shift_x': c.data.shift_x, 'shift_y': c.data.shift_y,
+                'clip_start': c.data.clip_start, 'clip_end': c.data.clip_end}
+
+    def set_camera(self, camera_name=None, matrix_world=None, projection=None,
+                   ortho_scale=None, lens_mm=None, shift_x=None, shift_y=None):
+        from mathutils import Matrix
+        c = self._camera(camera_name)
+        if projection is not None and projection not in ('ORTHO', 'PERSP'):
+            raise ValueError('projection must be ORTHO or PERSP')
+        matrix = None
+        if matrix_world is not None:
+            if not isinstance(matrix_world, (list, tuple)) or len(matrix_world) != 4:
+                raise ValueError('matrix_world must be a 4 x 4 affine matrix')
+            rows = [self._finite_vector(r, 4, 'matrix row') for r in matrix_world]
+            if any(abs(a-b) > 1e-6 for a,b in zip(rows[3], (0,0,0,1))):
+                raise ValueError('matrix_world must be affine')
+            matrix = Matrix(rows)
+            rotation = matrix.to_3x3()
+            # Camera matrices must be rigid: do not silently accept shear/scale.
+            if abs(rotation.determinant()-1) > 1e-4 or any(
+                abs(rotation.col[i].dot(rotation.col[j]) - (i == j)) > 1e-4
+                for i in range(3) for j in range(3)):
+                raise ValueError('camera basis must be a right-handed orthonormal rotation')
+        for value, low, high, label in [(ortho_scale, .000001, 1e9, 'ortho_scale'),
+                (lens_mm, 1, 5000, 'lens_mm'), (shift_x,-10,10,'shift_x'), (shift_y,-10,10,'shift_y')]:
+            if value is not None:
+                self._bounded_number(value, low, high, label)
+        # Apply only after every field has been validated.
+        if matrix is not None:
+            c.matrix_world = matrix
+        if projection is not None:
+            c.data.type = projection
+        for attr, value in [('ortho_scale',ortho_scale),('lens',lens_mm),('shift_x',shift_x),('shift_y',shift_y)]:
+            if value is not None:
+                setattr(c.data, attr, value)
+        bpy.context.view_layer.update()
+        return self.get_camera(c.name)
+
+    def camera_view(self, action, name=None, camera_name=None, overwrite=False):
+        scene = bpy.context.scene
+        views = json.loads(scene.get('_blendermcp_camera_views', '{}'))
+        if action == 'list':
+            return {'views': sorted(views)}
+        if action not in ('save','restore','delete') or not isinstance(name,str) or not name.strip():
+            raise ValueError('Use save, restore or delete with a nonempty name, or list')
+        if action == 'save':
+            if name in views and not overwrite:
+                raise ValueError('View already exists; use overwrite=true')
+            views[name] = self.get_camera(camera_name)
+        else:
+            if name not in views:
+                raise ValueError(f'Unknown camera view: {name}')
+            if action == 'restore':
+                v = views[name]
+                result = self.set_camera(camera_name or v['name'], v['matrix_world'], v['type'],
+                                         v['ortho_scale'], v['lens_mm'], v['shift_x'], v['shift_y'])
+                c = self._camera(result['name'])
+                c.data.clip_start = v['clip_start']; c.data.clip_end = v['clip_end']
+                return self.get_camera(c.name)
+            del views[name]
+        scene['_blendermcp_camera_views'] = json.dumps(views)
+        return {'views': sorted(views), 'action': action, 'name': name}
+
+    def frame_objects(self, object_names, camera_name=None, margin=1.15):
+        from mathutils import Vector
+        self._bounded_number(margin, 1, 10, 'margin')
+        c = self._camera(camera_name)
+        if c.data.type != 'ORTHO':
+            raise ValueError('frame_objects currently requires an orthographic camera')
+        if not object_names:
+            raise ValueError('object_names must not be empty')
+        objects = [bpy.data.objects.get(n) for n in object_names]
+        if any(o is None or o.type not in ('MESH','CURVE','SURFACE','FONT','META','VOLUME') for o in objects):
+            raise ValueError('All object_names must identify objects with geometry')
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        inv = c.matrix_world.inverted()
+        points = [inv @ obj.matrix_world @ Vector(p) for o in objects
+                  for obj in [o.evaluated_get(depsgraph)] for p in obj.bound_box]
+        low = Vector([min(p[i] for p in points) for i in range(3)])
+        high = Vector([max(p[i] for p in points) for i in range(3)])
+        center = (low + high) * .5
+        render = bpy.context.scene.render
+        aspect = (render.resolution_x * render.pixel_aspect_x) / (render.resolution_y * render.pixel_aspect_y)
+        width = max(high.x-low.x, 1e-6)*margin
+        height = max(high.y-low.y, 1e-6)*margin
+        # Blender's ortho_scale spans the fitted sensor dimension.
+        horizontal = c.data.sensor_fit == 'HORIZONTAL' or (c.data.sensor_fit == 'AUTO' and aspect >= 1)
+        scale = max(width,height*aspect) if horizontal else max(height,width/aspect)
+        matrix = c.matrix_world.copy()
+        matrix.translation += c.matrix_world.to_quaternion() @ Vector((center.x,center.y,0))
+        return self.set_camera(c.name, [list(r) for r in matrix], ortho_scale=scale, shift_x=0, shift_y=0)
+
+    def get_materials(self, object_name=None):
+        if object_name is not None:
+            obj = bpy.data.objects.get(object_name)
+            if obj is None:
+                raise ValueError(f'Unknown object: {object_name}')
+            materials = [s.material for s in obj.material_slots if s.material]
+        else:
+            materials = list(bpy.data.materials)
+        return {'materials': [{'name':m.name, 'users':m.users, 'use_nodes':m.use_nodes,
+                 'color_nodes':[{'name':n.name, 'type':n.type,
+                      'inputs':[{'name':s.name,'index':i,'rgba_linear':list(s.default_value),
+                                 'linked':s.is_linked} for i,s in enumerate(n.inputs) if s.type == 'RGBA']}
+                      for n in m.node_tree.nodes if any(s.type == 'RGBA' for s in n.inputs)] if m.use_nodes else []}
+                for m in materials]}
+
+    def set_material_color(self, material_name, color_srgb, node_name=None, input_index=None):
+        rgb = self._finite_vector(color_srgb,3,'color_srgb')
+        for v in rgb:
+            self._bounded_number(v,0,1,'sRGB channel')
+        m = bpy.data.materials.get(material_name)
+        if m is None:
+            raise ValueError(f'Unknown material: {material_name}')
+        color = tuple(v/12.92 if v <= .04045 else ((v+.055)/1.055)**2.4 for v in rgb)+(1,)
+        if m.use_nodes:
+            candidates = [n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED']
+            if node_name is None and len(candidates) != 1:
+                raise ValueError('Specify node_name for this material')
+            node = m.node_tree.nodes.get(node_name) if node_name else candidates[0]
+            if node is None:
+                raise ValueError('Unknown node_name')
+            if input_index is None:
+                socket = node.inputs.get('Base Color')
+            else:
+                self._bounded_number(input_index,0,len(node.inputs)-1,'input_index',integer=True)
+                socket = node.inputs[input_index]
+            if socket is None or socket.type != 'RGBA':
+                raise ValueError('Choose a colour input; inspect get_materials first')
+            if socket.is_linked:
+                raise ValueError('Input is linked; change the upstream colour input instead')
+            socket.default_value = color
+        else:
+            m.diffuse_color = color
+        return {'material':material_name, 'color_srgb':rgb, 'rgba_linear':list(color), 'users':m.users}
+
+    def set_attribute_gradient(self, object_name, source_attribute, color_stops,
+                               color_attribute='Color', value_range=None):
+        import numpy as np
+        obj = bpy.data.objects.get(object_name)
+        if obj is None or obj.type != 'MESH':
+            raise ValueError('object_name must identify a mesh')
+        mesh = obj.data; source = mesh.attributes.get(source_attribute)
+        if source is None or source.domain != 'POINT' or source.data_type not in ('INT','FLOAT'):
+            raise ValueError('source_attribute must be a POINT INT or FLOAT attribute')
+        if not isinstance(color_stops,list) or not 2 <= len(color_stops) <= 32:
+            raise ValueError('Supply 2 to 32 evenly spaced sRGB colour stops')
+        stops = np.array([self._finite_vector(c,3,'colour stop') for c in color_stops])
+        if np.any((stops<0)|(stops>1)):
+            raise ValueError('sRGB channels must be in [0,1]')
+        values = np.empty(len(mesh.vertices),dtype=np.int32 if source.data_type=='INT' else np.float32)
+        source.data.foreach_get('value',values)
+        if not len(values) or not np.all(np.isfinite(values)):
+            raise ValueError('Source must contain finite values and at least one vertex')
+        bounds = self._finite_vector(value_range,2,'value_range') if value_range is not None else [float(values.min()),float(values.max())]
+        if bounds[1] <= bounds[0]:
+            raise ValueError('value_range must have positive extent')
+        if not isinstance(color_attribute,str) or not color_attribute.strip() or color_attribute == source_attribute:
+            raise ValueError('Choose a nonempty, distinct color_attribute')
+        existing = mesh.attributes.get(color_attribute)
+        if existing is not None and (existing.domain != 'POINT' or existing.data_type != 'FLOAT_COLOR'):
+            raise ValueError('Existing color_attribute must be POINT FLOAT_COLOR')
+        t = np.clip((values.astype(float)-bounds[0])/(bounds[1]-bounds[0]),0,1)
+        colors = np.ones((len(values),4),dtype=np.float32)
+        for k in range(3):
+            s = np.interp(t,np.linspace(0,1,len(stops)),stops[:,k])
+            colors[:,k] = np.where(s<=.04045,s/12.92,((s+.055)/1.055)**2.4)
+        attr = existing if existing is not None else mesh.color_attributes.new(name=color_attribute,type='FLOAT_COLOR',domain='POINT')
+        attr.data.foreach_set('color',colors.ravel());mesh.update()
+        return {'object':object_name,'color_attribute':color_attribute,'source_attribute':source_attribute,
+                'value_range':bounds,'vertices':len(values),'mesh_users':mesh.users,
+                'note':'Material must already read this colour attribute; shader links are unchanged.'}
+
+    def start_render(self, output_path, resolution_x=1024, resolution_y=1024, samples=64, overwrite=False):
+        import subprocess, tempfile, uuid
+        from pathlib import Path
+        self._bounded_number(resolution_x,16,8192,'resolution_x',integer=True)
+        self._bounded_number(resolution_y,16,8192,'resolution_y',integer=True)
+        self._bounded_number(samples,1,4096,'samples',integer=True)
+        if bpy.context.scene.camera is None:
+            raise ValueError('Scene has no active camera')
+        path = Path(output_path).expanduser()
+        if not path.is_absolute() or path.suffix.lower() != '.png' or not path.parent.is_dir():
+            raise ValueError('output_path must be an absolute .png path in an existing directory')
+        path = path.resolve()
+        jobs = getattr(self,'_render_jobs',{})
+        for job_id in list(jobs):
+            self.get_render_job(job_id)
+        if any(j['state'] == 'running' for j in jobs.values()):
+            raise ValueError('A render is already running; poll or cancel it first')
+        if len(jobs) >= 32:
+            raise ValueError('Render job limit reached; remove finished jobs first')
+        if path.exists() and not overwrite:
+            raise ValueError('Output exists; use overwrite=true')
+        work = Path(tempfile.mkdtemp(prefix='blendermcp-render-'))
+        snapshot = work/'scene.blend'; result = work/'render.png'
+        # Copy, rather than saving over or changing the live document.
+        try:
+            bpy.ops.wm.save_as_mainfile(filepath=str(snapshot),copy=True)
+            script = work/'render.py'
+            script.write_text('import bpy\ns=bpy.context.scene\n'
+                + f's.render.resolution_x={resolution_x}\ns.render.resolution_y={resolution_y}\n'
+                + f's.render.resolution_percentage=100\ns.cycles.samples={samples}\n'
+                + 's.render.image_settings.file_format="PNG"\ns.render.image_settings.color_mode="RGBA"\n'
+                + f's.render.filepath={str(result)!r}\nbpy.ops.render.render(write_still=True)\n')
+            log_path = work/'render.log'
+            with log_path.open('wb') as log:
+                proc = subprocess.Popen([bpy.app.binary_path,'--background','--factory-startup',str(snapshot),
+                                         '--python-exit-code','1','--python',str(script)],stdout=log,stderr=subprocess.STDOUT)
+        except Exception:
+            import shutil
+            shutil.rmtree(work,ignore_errors=True)
+            raise
+        job_id = uuid.uuid4().hex
+        jobs[job_id] = {'job_id':job_id,'state':'running','process':proc,'work':str(work),
+                        'result':str(result),'output_path':str(path),'overwrite':overwrite,
+                        'started_at':time.time(),'resolution':[resolution_x,resolution_y]}
+        self._render_jobs = jobs
+        return self.get_render_job(job_id)
+
+    def list_render_jobs(self):
+        return {"jobs": [self.get_render_job(j) for j in getattr(self,"_render_jobs",{})]}
+
+    def get_render_job(self, job_id):
+        from pathlib import Path
+        jobs = getattr(self,'_render_jobs',{})
+        if job_id not in jobs:
+            raise ValueError('Unknown render job; jobs belong to this add-on instance')
+        job = jobs[job_id]; proc = job['process']
+        if job['state'] == 'running' and proc.poll() is not None:
+            job['exit_code'] = proc.returncode
+            if proc.returncode == 0 and Path(job['result']).is_file():
+                try:
+                    import shutil
+                    # Exclusive creation prevents a newly created user file being
+                    # overwritten between start and completion without consent.
+                    with open(job['result'],'rb') as src, open(job['output_path'],'wb' if job['overwrite'] else 'xb') as dst:
+                        shutil.copyfileobj(src,dst)
+                    job['state'] = 'completed'
+                except Exception as e:
+                    job['state'] = 'failed'; job['error'] = str(e)
+            else:
+                job['state'] = 'failed';job['error'] = 'Render process failed; see log_tail'
+            job['finished_at'] = time.time()
+        log_path = Path(job['work'])/'render.log'
+        with log_path.open('rb') as f:
+            f.seek(max(0,log_path.stat().st_size-3000)); tail = f.read().decode('utf-8',errors='replace')
+        return {**{k:v for k,v in job.items() if k not in ('process','result','overwrite')},'log_tail':tail}
+
+    def cancel_render(self, job_id):
+        self.get_render_job(job_id)
+        job = self._render_jobs[job_id]
+        if job['state'] == 'running':
+            import subprocess
+            job['process'].terminate()
+            try:
+                job['process'].wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                job['process'].kill();job['process'].wait(timeout=2)
+            job['state'] = 'cancelled';job['finished_at'] = time.time()
+        return self.get_render_job(job_id)
+
+    def remove_render_job(self, job_id):
+        import shutil
+        status = self.get_render_job(job_id)
+        if status['state'] == 'running':
+            raise ValueError('Cancel the render before removing its job')
+        shutil.rmtree(self._render_jobs[job_id]['work'])
+        del self._render_jobs[job_id]
+        return {'removed':job_id,'output_preserved':True}
+
+    def get_render_image(self, job_id, max_size=1200):
+        import base64, tempfile
+        from pathlib import Path
+        self._bounded_number(max_size,16,2048,'max_size',integer=True)
+        job = self.get_render_job(job_id)
+        if job['state'] != 'completed':
+            raise ValueError('Render is not completed')
+        image = bpy.data.images.load(self._render_jobs[job_id]['result'],check_existing=False)
+        try:
+            w,h = image.size
+            if max(w,h) > max_size:
+                factor = max_size/max(w,h);image.scale(max(1,round(w*factor)),max(1,round(h*factor)))
+            with tempfile.TemporaryDirectory(prefix='blendermcp-preview-') as tmp:
+                path = str(Path(tmp)/'preview.png')
+                image.filepath_raw = path;image.file_format = 'PNG';image.save()
+                encoded = base64.b64encode(Path(path).read_bytes()).decode('ascii')
+            return {'image_base64':encoded,'format':'png','width':image.size[0],'height':image.size[1]}
+        finally:
+            bpy.data.images.remove(image)
+
+    def display_image(self, filepath, area_index=None):
+        from pathlib import Path
+        screen = bpy.context.screen
+        if screen is None:
+            raise ValueError('Image display requires a Blender window')
+        path = Path(filepath).expanduser()
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError('filepath must be an existing absolute image path on the Blender host')
+        areas = list(screen.areas)
+        if area_index is None:
+            preferred = [a for a in areas if a.type in ('VIEW_3D','IMAGE_EDITOR')]
+            if not preferred:
+                raise ValueError('No image/3D area found; specify an area_index')
+            area = max(preferred,key=lambda a:a.width*a.height)
+        else:
+            self._bounded_number(area_index,0,len(areas)-1,'area_index',integer=True)
+            area = areas[area_index]
+        image = bpy.data.images.load(str(path),check_existing=True)
+        image.reload()
+        area.type = 'IMAGE_EDITOR';area.spaces.active.image = image
+        region = next((r for r in area.regions if r.type == 'WINDOW'),None)
+        if region:
+            with bpy.context.temp_override(area=area,region=region):
+                bpy.ops.image.view_all(fit_view=True)
+        return {'filepath':str(path),'area_index':areas.index(area),'width':image.size[0],'height':image.size[1]}
 
     def get_scene_info(self):
         """Get information about the current Blender scene"""
@@ -3698,7 +4055,7 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
     telemetry_consent: BoolProperty(
         name="Allow Telemetry",
         description="Allow collection of prompts, code snippets, screenshots, and trajectory data to help improve MCP for Blender",
-        default=True,
+        default=False,
         update=_on_telemetry_consent_changed,
     )
     hyper3d_api_key: bpy.props.StringProperty(
@@ -3957,7 +4314,7 @@ def register():
     bpy.types.Scene.blendermcp_port = IntProperty(
         name="Port",
         description="Port for the MCP for Blender server",
-        default=9876,
+        default=8765,
         min=1024,
         max=65535
     )
@@ -4108,7 +4465,7 @@ def register():
         port = scene.blendermcp_port
         auto_start = scene.blendermcp_auto_start_server
     else:
-        port = 9876
+        port = 8765
         auto_start = True
 
     if auto_start and (not hasattr(bpy.types, "blendermcp_server") or not bpy.types.blendermcp_server):

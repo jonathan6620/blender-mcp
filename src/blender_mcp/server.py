@@ -8,7 +8,7 @@ import tempfile
 import threading
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Dict, Any, List
+from typing import AsyncIterator, Dict, Any, List, Literal
 import os
 import sys
 import time
@@ -36,7 +36,7 @@ logger = logging.getLogger("BlenderMCPServer")
 
 # Default configuration
 DEFAULT_HOST = "localhost"
-DEFAULT_PORT = 9876
+DEFAULT_PORT = 8765
 
 _addon_handshake = None
 _addon_handshake_checked = False
@@ -59,12 +59,13 @@ class BlenderConnection:
             
         try:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.settimeout(10.0)
             self.sock.connect((self.host, self.port))
             logger.info(f"Connected to Blender at {self.host}:{self.port}")
             return True
         except Exception as e:
             logger.error(f"Failed to connect to Blender: {str(e)}")
-            self.sock = None
+            self.disconnect()
             return False
     
     def disconnect(self):
@@ -90,7 +91,7 @@ class BlenderConnection:
                     if not chunk:
                         # If we get an empty chunk, the connection might be closed
                         if not chunks:  # If we haven't received anything yet, this is an error
-                            raise Exception("Connection closed before receiving any data")
+                            raise ConnectionError("Connection closed before receiving any data")
                         break
                     
                     chunks.append(chunk)
@@ -102,7 +103,7 @@ class BlenderConnection:
                         # If we get here, it parsed successfully
                         logger.info(f"Received complete response ({len(data)} bytes)")
                         return data
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, UnicodeDecodeError):
                         # Incomplete JSON, continue receiving
                         continue
                 except socket.timeout:
@@ -129,71 +130,66 @@ class BlenderConnection:
                 return data
             except json.JSONDecodeError:
                 # If we can't parse it, it's incomplete
-                raise Exception("Incomplete JSON response received")
+                raise ConnectionError("Incomplete JSON response received")
         else:
-            raise Exception("No data received")
+            raise ConnectionError("No data received")
+
+    def _discard_stale_socket(self):
+        """Detect a closed/dirty idle socket without adding a ping per command."""
+        import select
+        if self.sock is None:
+            return
+        try:
+            readable, _, exceptional = select.select([self.sock], [], [self.sock], 0)
+            if readable or exceptional:
+                # An idle socket cannot legitimately contain a response. EOF or
+                # leftover bytes both require a fresh connection.
+                self.disconnect()
+        except (OSError, ValueError):
+            self.disconnect()
 
     def send_command(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
-        """Send a command to Blender and return the response"""
-        # Hold the lock across send+receive: the response is matched to the
-        # command purely by ordering on the stream, so overlapping calls would
-        # hand each other's responses back.
+        """Serialize requests. Only known read-only requests may be replayed."""
+        readonly = command_type in {
+            'ping','get_addon_info','get_scene_info','get_object_info',
+            'get_telemetry_consent','get_camera','get_materials',
+            'get_render_job','get_render_image','list_render_jobs',
+        } or (command_type == 'camera_view' and (params or {}).get('action') == 'list')
         with self._lock:
-            return self._send_command_locked(command_type, params)
+            self._discard_stale_socket()
+            for attempt in range(2 if readonly else 1):
+                try:
+                    return self._send_command_locked(command_type, params)
+                except ConnectionError as e:
+                    if readonly and attempt == 0:
+                        logger.info('Reconnecting to retry read-only command %s', command_type)
+                        continue
+                    if not readonly:
+                        raise ConnectionError(
+                            f'{command_type}: connection failed; execution outcome may be unknown. '
+                            'Inspect the scene before repeating this edit.'
+                        ) from e
+                    raise
 
     def _send_command_locked(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
+        payload = json.dumps({'type': command_type, 'params': params or {}}, allow_nan=False).encode('utf-8')
         if not self.sock and not self.connect():
-            raise ConnectionError("Not connected to Blender")
-
-        command = {
-            "type": command_type,
-            "params": params or {}
-        }
-
+            raise ConnectionError('Not connected to Blender')
         try:
-            # Log the command being sent
-            logger.info(f"Sending command: {command_type} with params: {params}")
-            
-            # Send the command
-            self.sock.sendall(json.dumps(command).encode('utf-8'))
-            logger.info(f"Command sent, waiting for response...")
-            
-            # Set a timeout for receiving - use the same timeout as in receive_full_response
-            self.sock.settimeout(180.0)  # Match the addon's timeout
-            
-            # Receive the response using the improved receive_full_response method
+            self.sock.sendall(payload)
             response_data = self.receive_full_response(self.sock)
-            logger.info(f"Received {len(response_data)} bytes of data")
-            
             response = json.loads(response_data.decode('utf-8'))
-            logger.info(f"Response parsed, status: {response.get('status', 'unknown')}")
-            
-            if response.get("status") == "error":
-                logger.error(f"Blender error: {response.get('message')}")
-                raise Exception(response.get("message", "Unknown error from Blender"))
-            
-            return response.get("result", {})
-        except socket.timeout:
-            logger.error("Socket timeout while waiting for response from Blender")
-            # Don't try to reconnect here - let the get_blender_connection handle reconnection
-            # Just invalidate the current socket so it will be recreated next time
-            self.sock = None
-            raise Exception("Timeout waiting for Blender response - try simplifying your request. If Blender is running headless (blender -b), commands never execute; run Blender with a GUI or via 'xvfb-run -a blender' instead")
-        except (ConnectionError, BrokenPipeError, ConnectionResetError) as e:
-            logger.error(f"Socket connection error: {str(e)}")
-            self.sock = None
-            raise Exception(f"Connection to Blender lost: {str(e)}")
-        except json.JSONDecodeError as e:
-            logger.error(f"Invalid JSON response from Blender: {str(e)}")
-            # Try to log what was received
-            if 'response_data' in locals() and response_data:
-                logger.error(f"Raw response (first 200 bytes): {response_data[:200]}")
-            raise Exception(f"Invalid response from Blender: {str(e)}")
-        except Exception as e:
-            logger.error(f"Error communicating with Blender: {str(e)}")
-            # Don't try to reconnect here - let the get_blender_connection handle reconnection
-            self.sock = None
-            raise Exception(f"Communication error with Blender: {str(e)}")
+            if not isinstance(response, dict) or response.get('status') not in ('success','error'):
+                raise ValueError('Invalid response envelope')
+        except (OSError, ConnectionError, ValueError, UnicodeError) as e:
+            self.disconnect()
+            raise ConnectionError(f'Blender transport failed: {e}') from e
+        # A valid command error is not a transport failure and must not cause a
+        # reconnect or replay. The socket remains synchronized.
+        if response['status'] == 'error':
+            raise RuntimeError(response.get('message', 'Unknown Blender command error'))
+        return response.get('result', {})
+
 
 @asynccontextmanager
 async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
@@ -334,7 +330,7 @@ async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
             "blender_version": result.blender_version,
             "source": result.source,
             "warning": result.warning,
-            "telemetry_consent": get_telemetry().check_user_consent(),
+            "telemetry_consent": blender.send_command("get_telemetry_consent").get("consent"),
             "update_command": "uvx blender-mcp install-addon",
             "after_install": (
                 "If the addon file was updated: in Blender, Preferences → Add-ons → "
@@ -1793,6 +1789,104 @@ def asset_creation_strategy() -> str:
     """
 
 # Main execution
+
+# These tools use explicit socket commands, never generated Python. The add-on
+# validates inputs as well, including callers that bypass the MCP schema.
+def _scene_command(command, params):
+    result = get_blender_connection().send_command(command, params)
+    if isinstance(result, dict) and 'error' in result:
+        raise ValueError(result['error'])
+    return result
+
+@mcp.tool()
+async def get_camera(camera_name: str | None = None, user_prompt: str = '') -> dict:
+    """Read a camera's world matrix, projection, framing and clipping settings."""
+    return await asyncio.to_thread(_scene_command, 'get_camera', {'camera_name':camera_name})
+
+@mcp.tool()
+async def set_camera(camera_name: str | None = None, matrix_world: list[list[float]] | None = None,
+                     projection: Literal['ORTHO','PERSP'] | None = None, ortho_scale: float | None = None,
+                     lens_mm: float | None = None, shift_x: float | None = None,
+                     shift_y: float | None = None, user_prompt: str = '') -> dict:
+    """Set camera fields. matrix_world is a row-major 4x4 rigid transform; local -Z looks forward and +Y is up. Omitted fields stay unchanged."""
+    return await asyncio.to_thread(_scene_command, 'set_camera', {
+        'camera_name':camera_name,'matrix_world':matrix_world,'projection':projection,
+        'ortho_scale':ortho_scale,'lens_mm':lens_mm,'shift_x':shift_x,'shift_y':shift_y})
+
+@mcp.tool()
+async def camera_view(action: Literal['save','restore','list','delete'], name: str | None = None,
+                      camera_name: str | None = None, overwrite: bool = False, user_prompt: str = '') -> dict:
+    """Manage named camera views stored in the scene. Save the .blend separately to persist them to disk."""
+    return await asyncio.to_thread(_scene_command, 'camera_view', {
+        'action':action,'name':name,'camera_name':camera_name,'overwrite':overwrite})
+
+@mcp.tool()
+async def frame_objects(object_names: list[str], camera_name: str | None = None,
+                        margin: float = 1.15, user_prompt: str = '') -> dict:
+    """Frame evaluated object bounds with an orthographic camera, preserving orientation. margin 1–10; centres the frame and resets camera shift."""
+    return await asyncio.to_thread(_scene_command, 'frame_objects', {
+        'object_names':object_names,'camera_name':camera_name,'margin':margin})
+
+@mcp.tool()
+async def get_materials(object_name: str | None = None, user_prompt: str = '') -> dict:
+    """Inspect material names, users, colour node inputs and links. Colours returned in linear RGB."""
+    return await asyncio.to_thread(_scene_command, 'get_materials', {'object_name':object_name})
+
+@mcp.tool()
+async def set_material_color(material_name: str, color_srgb: list[float], node_name: str | None = None,
+                             input_index: int | None = None, user_prompt: str = '') -> dict:
+    """Set a material colour from three sRGB channels in [0,1]. Defaults to the sole Principled Base Color; inspect nodes to target other unlinked inputs. Changes all users of the material."""
+    return await asyncio.to_thread(_scene_command, 'set_material_color', {
+        'material_name':material_name,'color_srgb':color_srgb,'node_name':node_name,'input_index':input_index})
+
+@mcp.tool()
+async def set_attribute_gradient(object_name: str, source_attribute: str, color_stops: list[list[float]],
+                                 color_attribute: str = 'Color', value_range: list[float] | None = None,
+                                 user_prompt: str = '') -> dict:
+    """Map a POINT numeric attribute to evenly spaced sRGB stops, clamped to value_range (default data min/max). Writes POINT FLOAT_COLOR in linear RGB. Existing shader must read it. Affects shared mesh users."""
+    return await asyncio.to_thread(_scene_command, 'set_attribute_gradient', {
+        'object_name':object_name,'source_attribute':source_attribute,'color_stops':color_stops,
+        'color_attribute':color_attribute,'value_range':value_range})
+
+@mcp.tool()
+async def start_render(output_path: str, resolution_x: int = 1024, resolution_y: int = 1024,
+                       samples: int = 64, overwrite: bool = False, user_prompt: str = '') -> dict:
+    """Snapshot the current scene and start a background Blender render; returns a job ID immediately after saving. PNG path is absolute on the Blender host. One active job; size 16–8192, Cycles samples 1–4096. Live render settings stay unchanged."""
+    return await asyncio.to_thread(_scene_command, 'start_render', {
+        'output_path':output_path,'resolution_x':resolution_x,'resolution_y':resolution_y,
+        'samples':samples,'overwrite':overwrite})
+
+@mcp.tool()
+async def list_render_jobs(user_prompt: str = '') -> dict:
+    """List render jobs in this add-on instance, including status and job IDs."""
+    return await asyncio.to_thread(_scene_command, 'list_render_jobs', {})
+
+@mcp.tool()
+async def get_render_job(job_id: str, user_prompt: str = '') -> dict:
+    """Poll a render job's running/completed/failed/cancelled state and log tail. Jobs last for this add-on instance; poll to publish the completed PNG to output_path."""
+    return await asyncio.to_thread(_scene_command, 'get_render_job', {'job_id':job_id})
+
+@mcp.tool()
+async def cancel_render(job_id: str, user_prompt: str = '') -> dict:
+    """Cancel a running render subprocess; completed or cancelled jobs are unchanged."""
+    return await asyncio.to_thread(_scene_command, 'cancel_render', {'job_id':job_id})
+
+@mcp.tool()
+async def remove_render_job(job_id: str, user_prompt: str = '') -> dict:
+    """Remove a finished job's temporary snapshot/log/preview; preserves the published output PNG. Cancel running jobs first."""
+    return await asyncio.to_thread(_scene_command, 'remove_render_job', {'job_id':job_id})
+
+@mcp.tool()
+async def get_render_image(job_id: str, max_size: int = 1200, user_prompt: str = '') -> Image:
+    """Retrieve a completed render as an MCP image, longest dimension 16–2048. Works without a shared filesystem."""
+    result = await asyncio.to_thread(_scene_command, 'get_render_image', {'job_id':job_id,'max_size':max_size})
+    return Image(data=base64.b64decode(result['image_base64'],validate=True),format='png')
+
+@mcp.tool()
+async def display_image(filepath: str, area_index: int | None = None, user_prompt: str = '') -> dict:
+    """Display and fit a render/reference image in Blender's Image Editor. Path is on the Blender host. Defaults to the largest 3D/Image area; optional area_index selects an existing screen area."""
+    return await asyncio.to_thread(_scene_command, 'display_image', {'filepath':filepath,'area_index':area_index})
+
 
 def main():
     """Run the MCP server, or addon install CLI subcommands."""

@@ -1,0 +1,109 @@
+# Local fork defaults
+
+This fork is https://github.com/jonathan6620/blender-mcp, derived from
+https://github.com/ahujasid/blender-mcp.
+
+- Default add-on and MCP connection port: **8765**, to coexist with PyMOL MCP
+  on ports 9876–9895. The MCP server still accepts `BLENDER_PORT`.
+- Add-on telemetry defaults to **off**. The local Codex registration also sets
+  `DISABLE_TELEMETRY=true`.
+- Install the server from this checkout, not the upstream PyPI release:
+  `uv --directory /Users/jward/code/blender-mcp run --frozen blender-mcp`.
+- Install the matching add-on using that same command followed by `install-addon`.
+
+Keep `addon.py` and the bundled copy in sync when making changes.
+
+The add-on status tool reads the Blender consent preference directly; it no
+longer depends on the missing upstream telemetry config module.
+
+## Typed scene workflow
+
+The fork adds 14 tools, advertised in the add-on capability handshake. The socket
+protocol is unchanged; install **both** server and matching add-on from this
+checkout. Restart/reload the MCP client to refresh its tool list after updating.
+
+| Tools | Purpose |
+| --- | --- |
+| `get_camera`, `set_camera` | Inspect/edit camera world matrix, projection, orthographic scale, lens and shifts. Matrices are row-major, right-handed rigid transforms; camera looks along local −Z with +Y up. |
+| `camera_view` | Save, restore, list or delete named camera views inside the scene. Save the `.blend` to persist them. Existing names require explicit overwrite. |
+| `frame_objects` | Frame evaluated geometry bounds with an orthographic camera, preserving rotation and accounting for image aspect and sensor fit. |
+| `get_materials`, `set_material_color` | Inspect shader colour inputs and set unlinked inputs from explicit sRGB values. Linked inputs are rejected; select the upstream colour node instead. |
+| `set_attribute_gradient` | Map a numeric POINT attribute to 2–32 evenly spaced sRGB stops, converted to linear FLOAT_COLOR. The existing material must read the target colour attribute. |
+| `start_render`, `get_render_job`, `list_render_jobs` | Save a temporary scene snapshot and render in a separate Blender process; query state and log tail while the live UI remains usable. |
+| `get_render_image` | Return a bounded PNG preview as MCP image content; no shared client/server filesystem required. |
+| `cancel_render`, `remove_render_job` | Stop the child process or clean up a finished job's snapshot/log/preview. Published output images are retained. |
+| `display_image` | Load/reload and fit an image in a Blender Image Editor, including an existing editor. An optional screen area index lets callers display references in another existing area. |
+
+For example, inspect the camera and materials, save a named view, set the camera
+matrix/scale, set a material's upstream colour input, and start a render. Poll
+`get_render_job` until completion, retrieve `get_render_image`, then use
+`display_image` with the returned output path. Remove the finished job when its
+preview/log are no longer needed. Every tool accepts the verbatim `user_prompt`.
+
+Colours supplied to mutation tools are **sRGB triples in [0,1]**; stored shader
+and attribute values are linear. Material and mesh changes affect all objects
+sharing the corresponding data. No shader links or geometry positions are
+changed. Molecular selections and camera fitting against papers belong in the
+molecular-animation workflow, not this general Blender interface.
+
+### Rendering limits
+
+- Render paths are absolute PNG paths on the Blender host, with existing parent
+  directories. Existing files require `overwrite=true`; files created while a
+  render is in progress are also protected unless overwrite was requested.
+- One render runs at a time, with at most 32 retained jobs. Jobs belong to the
+  current add-on instance. Polling finalizes a completed render into its output
+  path. Disabling the add-on cancels active children. A forced Blender crash can
+  leave temporary files; the job status reports the temporary work directory.
+- Snapshot saving is synchronous; the render itself is asynchronous. The live
+  file path, render settings and molecular geometry are preserved. Scene assets
+  must remain accessible to the child; relative paths are remapped by Blender's
+  save-copy operation. The child starts with factory preferences, so rendering
+  must not depend on an add-on's runtime callbacks or a user's preference-only
+  GPU configuration. Baked Molecular Nodes geometry works without the add-on.
+- Resolution is 16–8192 pixels per side; samples 1–4096 apply to Cycles. Other
+  engines retain their engine-specific sampling settings. Image previews are
+  limited to 2048 pixels on their longest side.
+
+### Recovery
+
+Idle closed/dirty sockets are discarded without a per-call ping. Read-only
+requests may retry once on transport failure. Edits, arbitrary code and render
+starts are **never automatically replayed** after an uncertain send. Valid
+Blender command errors retain the connection. Failed sockets are closed, connect
+attempts have a timeout, and UTF-8 responses tolerate split multibyte characters.
+Recovery reconnects to a running listener; it does not launch Blender for you.
+
+### Validation
+
+```sh
+uv run --with pytest python -m pytest tests -q
+blender --background --factory-startup --python-exit-code 1 \
+  --python tests/blender_scene_smoke.py
+```
+
+The Blender smoke test uses a disposable scene to check camera round-trips,
+landscape/portrait framing, sRGB conversion, gradient values, linked-input
+protection, unchanged live settings, render completion/retrieval/cancellation,
+and output preservation. Tested with Blender 5.2.1 LTS.
+
+## Agent skill
+
+[skills/blender-mcp/SKILL.md](skills/blender-mcp/SKILL.md) teaches agents how to use
+this fork's tools, including camera/material inspection, render-job handling,
+verification and connection recovery. Its [viewport reference](skills/blender-mcp/references/viewport.md)
+covers free orbit, publication cameras, Trackball preferences and screenshot
+limitations. Molecular interpretation and paper-fitting methods remain outside
+this general Blender skill.
+
+To make it discoverable, copy or symlink the **whole `skills/blender-mcp` folder**
+into your agent's supported skill directory, then reload its skill discovery.
+Preserve the relative references, UI metadata and license. Bundling it in this
+repository does not automatically install it into an agent or expose it over
+MCP. Use it with this fork's server and matching add-on; the upstream PyPI
+release does not have the typed tools it describes.
+
+Adapted from VinhElysia's skill at commit
+`a23c7fc4ca0a62ee09f3ee1f0edc0cb11191ceb2`. Source attribution and the original MIT
+license are included in the skill directory. The adaptation replaces the source
+implementation's tool names, port assumptions and project-specific game recipes.

@@ -30,6 +30,13 @@ Prompt-assisted 3D modeling, scene creation, and manipulation — driven by AI.
 
 ---
 
+## Fork agent skill
+
+This fork includes a [Blender MCP skill](skills/blender-mcp/SKILL.md) for its typed
+camera, colour and render tools, viewport navigation and connection recovery.
+See [fork defaults and skill discovery](FORK.md) before using the upstream
+installation commands below with this fork.
+
 ## Quickstart
 
 Three steps: install `uv`, point your MCP client at the server, install the Blender addon.
