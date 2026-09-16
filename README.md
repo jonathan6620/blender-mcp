@@ -718,3 +718,11 @@ This is a third-party integration and not made by Blender. Made by [Siddharth](h
 **If MCP for Blender is useful to you, consider starring the repo**
 
 </div>
+
+### Fork inspection and export tools
+
+This fork also provides `describe_node_type`, `bpy_api_lookup` and guarded
+`export_scene` (GLB/FBX), plus Python error tracebacks, deferred add-on startup,
+and `--host`/`--port` connection flags. See [FORK.md](FORK.md#inspection-export-and-connection-updates)
+for contracts, upstream attribution and validation. Use the matching add-on
+(protocol 6) and reload your MCP client after updating.

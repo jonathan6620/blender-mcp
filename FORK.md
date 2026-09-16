@@ -18,8 +18,9 @@ longer depends on the missing upstream telemetry config module.
 
 ## Typed scene workflow
 
-The fork adds 17 tools, advertised in the add-on capability handshake. The socket
-protocol is unchanged; install **both** server and matching add-on from this
+The fork exposes 48 MCP tools, including the 17 typed scene tools below and
+three inspection/export tools described at the end. The add-on handshake requires
+protocol version 6; the socket message format is unchanged; install **both** server and matching add-on from this
 checkout. Restart/reload the MCP client to refresh its tool list after updating.
 
 | Tools | Purpose |
@@ -133,3 +134,47 @@ presentation checks through MCP in an isolated Blender instance. Its
 [evaluation](benchmarks/biomolecular/evaluation.md) distinguishes measured tool
 passes from molecular workflows requiring adapters and independent scientific
 validation. It does not claim ChimeraX-equivalent surface or analysis results.
+
+## Inspection, export and connection updates
+
+Selected implementations adapted directly from ahujasid/blender-mcp, without
+merging its branch: node/API introspection and tracebacks (`0b506e1`), deferred
+startup (`79ee92b`), connection flags (`f8f5e59`), export interface (`da34bad`) and
+server guidance (`22a982a`). Their original MIT attribution remains in the source.
+
+- `describe_node_type` inspects real node properties/sockets in a disposable tree,
+  including mode overrides, availability flags and warnings for invalid overrides.
+  `bpy_api_lookup` reads RNA types, properties, functions and operators. These
+  read-only calls may retry once on a transport failure. Neither describes an
+  arbitrary loaded Molecular Nodes group's interface.
+- `execute_blender_code` preserves exception type, message and traceback through
+  the socket/tool layers. Short server instructions favor typed tools, reuse of
+  known state and verification appropriate to the edit.
+- `export_scene` exports GLB/FBX with named descendants, selection or whole-scene
+  scope. Unlike the upstream implementation it requires an absolute path and an
+  existing directory, restores selection/active object/Object or Edit mode on
+  failure too, and stages output before atomic publication. It refuses existing
+  files unless `overwrite=true`; non-overwrite publication also protects against
+  concurrent writers. No automatic replay after a lost response. Export remains
+  synchronous, and molecular identity needs a separate manifest.
+- `--host` and `--port` override environment variables, which override defaults.
+  Port 8765 and telemetry-off defaults are preserved.
+- Add-on startup is deferred until the scene is ready, retries failed starts,
+  skips background auto-start, avoids competing listeners and respects manual
+  disconnect across file loads. The isolated benchmark starts its listener
+  explicitly after choosing its dedicated port.
+
+Install the matching add-on and reload the MCP client for the three new schemas.
+The feature smoke test exercises actual Blender RNA, GLB and FBX writers,
+selection/edit-mode restoration, failed exports and competing output writers:
+
+```sh
+blender --background --factory-startup --python-exit-code 1 \
+  --python tests/blender_features_smoke.py
+```
+
+Validation on Blender 5.2.1 LTS (2026-09-15): 159 unit tests passed; scene,
+viewport and feature smoke tests passed; the isolated FGFR MCP benchmark retained
+7 passes, 0 failures and 10 scientific-analysis gaps. The earlier checked-in
+benchmark evaluation remains a baseline; this run's raw report is in ignored
+`benchmarks/artifacts/biomolecular/report.json`.

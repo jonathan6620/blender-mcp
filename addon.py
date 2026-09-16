@@ -37,7 +37,7 @@ bl_info = {
 }
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 5
+ADDON_PROTOCOL_VERSION = 6
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -53,6 +53,83 @@ RODIN_FREE_TRIAL_KEY = "vibecoding"
 # Add User-Agent as required by Poly Haven API
 REQ_HEADERS = requests.utils.default_headers()
 REQ_HEADERS.update({"User-Agent": "blender-mcp"})
+
+_user_stopped_server = False
+
+def _blendermcp_port_has_listener(host, port):
+    """Return True when another process already owns the MCP endpoint."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(0.15)
+    try:
+        return probe.connect_ex((host, port)) == 0
+    finally:
+        probe.close()
+
+def _blendermcp_ensure_server_running():
+    """Start the bridge after Blender's UI and scene context are ready.
+
+    Returning a delay asks Blender's timer system to retry when a launch-time
+    socket or context race prevented the first attempt.
+    """
+    if bpy.app.background:
+        return None
+
+    scene = getattr(bpy.context, "scene", None)
+    if scene is None:
+        return 0.5
+
+    server = getattr(bpy.types, "blendermcp_server", None)
+    if not scene.blendermcp_auto_start_server or _user_stopped_server:
+        scene.blendermcp_server_running = bool(server is not None and server.running)
+        return None
+
+    port = scene.blendermcp_port
+    if server is None:
+        if _blendermcp_port_has_listener("localhost", port):
+            scene.blendermcp_server_running = False
+            print(f"BlenderMCP: port {port} is already in use; auto-start skipped.")
+            return None
+        server = BlenderMCPServer(port=port)
+        bpy.types.blendermcp_server = server
+
+    if not server.running:
+        # Safe while stopped and necessary when a newly loaded scene selects a
+        # different port. Never retarget an active connection.
+        server.port = port
+        server.start()
+
+    scene.blendermcp_server_running = server.running
+
+    return None if server.running else 1.0
+
+def _blendermcp_schedule_auto_start(delay=0.5):
+    """Schedule one persistent startup callback if none is already pending."""
+    if not bpy.app.timers.is_registered(_blendermcp_ensure_server_running):
+        bpy.app.timers.register(
+            _blendermcp_ensure_server_running,
+            first_interval=delay,
+            persistent=True,
+        )
+
+@persistent
+def _blendermcp_load_post(_unused):
+    """Retry auto-start after Blender loads a startup file or another blend."""
+    _blendermcp_schedule_auto_start()
+
+def _blendermcp_register_auto_start():
+    """Install the load handler and defer the initial startup attempt."""
+    global _user_stopped_server
+    _user_stopped_server = False
+    if _blendermcp_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_blendermcp_load_post)
+    _blendermcp_schedule_auto_start()
+
+def _blendermcp_unregister_auto_start():
+    """Remove callbacks owned by the add-on before it is disabled."""
+    if _blendermcp_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_blendermcp_load_post)
+    if bpy.app.timers.is_registered(_blendermcp_ensure_server_running):
+        bpy.app.timers.unregister(_blendermcp_ensure_server_running)
 
 #region Poly Pizza constants and helpers
 
@@ -771,6 +848,9 @@ class BlenderMCPServer:
             "get_scene_info": self.get_scene_info,
             "get_world_state_snapshot": self.get_world_state_snapshot,
             "get_addon_info": self.get_addon_info,
+            "describe_node_type": self.describe_node_type,
+            "bpy_api_lookup": self.bpy_api_lookup,
+            "export_scene": self.export_scene,
             "get_object_info": self.get_object_info,
             "get_viewport_screenshot": self.get_viewport_screenshot,
             "execute_code": self.execute_code,
@@ -857,6 +937,9 @@ class BlenderMCPServer:
                 "get_scene_info",
                 "get_world_state_snapshot",
                 "get_addon_info",
+                "describe_node_type",
+                "bpy_api_lookup",
+                "export_scene",
                 "get_object_info",
                 "get_viewport_screenshot",
                 "execute_code",
@@ -1847,8 +1930,412 @@ class BlenderMCPServer:
             captured_output = capture_buffer.getvalue()
             return {"executed": True, "result": captured_output}
         except Exception as e:
-            raise Exception(f"Code execution error: {str(e)}")
+            # Give the caller the same detail we have: exception type, message,
+            # and a full traceback (with line numbers into the submitted code),
+            # instead of collapsing everything into one string. Callers that ran
+            # a multi-line script otherwise cannot tell which line failed.
+            tb = traceback.format_exc()
+            raise Exception(
+                json.dumps({
+                    "exception_type": type(e).__name__,
+                    "message": str(e),
+                    "traceback": tb,
+                })
+            )
 
+
+
+    @staticmethod
+    def _describe_property(prop):
+        """Structured description of a single bpy RNA property."""
+        entry = {
+            "identifier": prop.identifier,
+            "name": prop.name,
+            "type": prop.type,  # FLOAT, INT, BOOLEAN, STRING, ENUM, POINTER, COLLECTION
+            "description": prop.description,
+        }
+        for attr in ("is_required", "is_readonly", "is_argument_optional", "array_length"):
+            value = getattr(prop, attr, None)
+            if value is not None:
+                entry[attr] = value
+
+        if prop.type == 'ENUM':
+            try:
+                entry["enum_items"] = [item.identifier for item in prop.enum_items]
+            except Exception:
+                pass
+            try:
+                entry["default"] = prop.default
+            except Exception:
+                pass
+        elif prop.type in ('FLOAT', 'INT'):
+            try:
+                entry["default"] = (
+                    list(prop.default_array) if getattr(prop, "array_length", 0) else prop.default
+                )
+            except Exception:
+                pass
+            for attr in ("hard_min", "hard_max", "soft_min", "soft_max", "subtype", "unit", "step"):
+                value = getattr(prop, attr, None)
+                if value is not None:
+                    entry[attr] = value
+        elif prop.type == 'BOOLEAN':
+            try:
+                entry["default"] = prop.default
+            except Exception:
+                pass
+        elif prop.type == 'STRING':
+            try:
+                entry["default"] = prop.default
+            except Exception:
+                pass
+            max_length = getattr(prop, "max_length", None)
+            if max_length:
+                entry["max_length"] = max_length
+        elif prop.type == 'POINTER':
+            fixed_type = getattr(prop, "fixed_type", None)
+            if fixed_type is not None:
+                entry["pointer_type"] = fixed_type.identifier
+        elif prop.type == 'COLLECTION':
+            fixed_type = getattr(prop, "fixed_type", None)
+            if fixed_type is not None:
+                entry["collection_type"] = fixed_type.identifier
+        return entry
+
+    def describe_node_type(self, bl_idname, property_overrides=None):
+        """Describe a node type's properties and socket schema.
+
+        This is the fix for the single most common failure mode: guessing
+        socket names/indices and enum values instead of looking them up.
+        Since a node's sockets are only known once instantiated (and can
+        depend on mode-like properties, e.g. Mix's `data_type`), this
+        creates a throwaway node in a scratch node tree, optionally applies
+        `property_overrides` first (e.g. {"data_type": "RGBA"}) so the
+        caller can see the exact socket layout for the mode they intend to
+        use, then reports its properties/inputs/outputs, and finally
+        deletes the scratch tree. Nothing in the user's actual scene is
+        touched.
+        """
+        node_cls = getattr(bpy.types, bl_idname, None)
+        if node_cls is None or not (isinstance(node_cls, type) and issubclass(node_cls, bpy.types.Node)):
+            candidates = [
+                name for name in dir(bpy.types)
+                if "Node" in name and bl_idname.lower() in name.lower()
+            ]
+            return {
+                "error": f"Unknown node type: {bl_idname}",
+                "did_you_mean": sorted(candidates)[:15],
+            }
+
+        tree_type_candidates = [
+            "ShaderNodeTree", "GeometryNodeTree", "CompositorNodeTree", "TextureNodeTree",
+        ]
+        node = None
+        tree = None
+        used_tree_type = None
+        attempts = []
+        for tree_type in tree_type_candidates:
+            tmp_tree = None
+            try:
+                tmp_tree = bpy.data.node_groups.new(name="__mcp_introspect_tmp__", type=tree_type)
+                node = tmp_tree.nodes.new(type=bl_idname)
+                tree = tmp_tree
+                used_tree_type = tree_type
+                break
+            except Exception as e:
+                attempts.append(f"{tree_type}: {e}")
+                if tmp_tree is not None:
+                    try:
+                        bpy.data.node_groups.remove(tmp_tree)
+                    except Exception:
+                        pass
+
+        if node is None:
+            return {
+                "error": f"Could not instantiate node '{bl_idname}' in any node tree type",
+                "attempts": attempts,
+            }
+
+        try:
+            warnings = []
+            if property_overrides is not None and not isinstance(property_overrides, dict):
+                raise ValueError("property_overrides must be an object")
+            if property_overrides:
+                for key, value in property_overrides.items():
+                    try:
+                        setattr(node, key, value)
+                    except Exception as e:
+                        warnings.append(f"Could not set property '{key}' = {value!r}: {e}")
+
+            base_props = set(bpy.types.Node.bl_rna.properties.keys())
+            properties = [
+                self._describe_property(prop)
+                for prop in node.bl_rna.properties
+                if prop.identifier not in base_props
+            ]
+
+            def describe_sockets(sockets):
+                out = []
+                for index, socket in enumerate(sockets):
+                    entry = {
+                        "index": index,
+                        "identifier": socket.identifier,
+                        "name": socket.name,
+                        "type": socket.type,
+                        "is_multi_input": getattr(socket, "is_multi_input", False),
+                        "hide_value": getattr(socket, "hide_value", False),
+                        "is_linked": socket.is_linked,
+                        "enabled": socket.enabled,
+                        "is_unavailable": getattr(socket, "is_unavailable", False),
+                    }
+                    if hasattr(socket, "default_value"):
+                        try:
+                            default_value = socket.default_value
+                            if hasattr(default_value, "__len__") and not isinstance(default_value, str):
+                                entry["default_value"] = list(default_value)
+                            else:
+                                entry["default_value"] = (
+                                    {"name": default_value.name, "rna_type": default_value.bl_rna.identifier}
+                                    if isinstance(default_value, bpy.types.ID) else default_value
+                                )
+                        except Exception:
+                            pass
+                    out.append(entry)
+                return out
+
+            result = {
+                "bl_idname": bl_idname,
+                "label": node.bl_label,
+                "instantiated_in": used_tree_type,
+                "properties": properties,
+                "inputs": describe_sockets(node.inputs),
+                "outputs": describe_sockets(node.outputs),
+                "applied_property_overrides": property_overrides or {},
+                "note": (
+                    "Sockets reflect the node's current property values (after any "
+                    "property_overrides applied above). Enum/mode-like properties "
+                    "(e.g. data_type, blend_type) can add, remove or reorder sockets - "
+                    "pass the mode you intend to use via property_overrides to see the "
+                    "real layout before writing code that indexes these sockets."
+                ),
+            }
+            if warnings:
+                result["warnings"] = warnings
+            return result
+        finally:
+            try:
+                bpy.data.node_groups.remove(tree)
+            except Exception:
+                pass
+
+    def bpy_api_lookup(self, query):
+        """Structured RNA reference lookup: types, properties, functions, operators.
+
+        Accepts things like:
+          - "ShaderNodeTexSky" or "bpy.types.ShaderNodeTexSky"       -> full type schema
+          - "ShaderNodeTexSky.sky_type"                              -> one property, with enum items
+          - "Object.ray_cast"                                        -> one method's parameters/returns
+          - "bpy.ops.mesh.primitive_cube_add"                        -> operator parameters
+        This replaces scraping `help()` text: every answer is structured
+        JSON with real type names, enum identifiers, and required/optional
+        flags, not something that has to be re-parsed out of a text blob.
+        """
+        query = (query or "").strip()
+        if not query:
+            return {"error": "Empty query"}
+
+        q = query[4:] if query.startswith("bpy.") else query
+
+        # bpy.ops.<category>.<operator_name>
+        if q.startswith("ops."):
+            op_parts = q[len("ops."):].split(".")
+            op_parts = [p.split("(")[0] for p in op_parts if p]
+            if len(op_parts) < 2:
+                return {"error": f"Incomplete operator path: bpy.{q}. Expected bpy.ops.<category>.<name>"}
+            category, op_name = op_parts[0], op_parts[1]
+            op_group = getattr(bpy.ops, category, None)
+            op = getattr(op_group, op_name, None) if op_group is not None else None
+            if op is None:
+                return {"error": f"Unknown operator: bpy.ops.{category}.{op_name}"}
+            try:
+                rna = op.get_rna_type()
+            except Exception as e:
+                return {"error": f"Could not introspect operator bpy.ops.{category}.{op_name}: {e}"}
+            parameters = [
+                self._describe_property(prop)
+                for prop in rna.properties
+                if prop.identifier != "rna_type"
+            ]
+            return {
+                "kind": "operator",
+                "idname": f"bpy.ops.{category}.{op_name}",
+                "label": rna.name,
+                "description": rna.description,
+                "parameters": parameters,
+            }
+
+        parts = [p for p in q.split(".") if p and p != "types"]
+        if not parts:
+            return {"error": "Empty query"}
+
+        type_name = parts[0]
+        node_cls = getattr(bpy.types, type_name, None)
+        if node_cls is None:
+            matches = sorted(
+                name for name in dir(bpy.types)
+                if type_name.lower() in name.lower()
+            )
+            return {
+                "error": f"Unknown type: {type_name}",
+                "did_you_mean": matches[:15],
+            }
+
+        if len(parts) == 1:
+            properties = [
+                self._describe_property(prop)
+                for prop in node_cls.bl_rna.properties
+                if prop.identifier != "rna_type"
+            ]
+            functions = []
+            for func in node_cls.bl_rna.functions:
+                functions.append({
+                    "identifier": func.identifier,
+                    "description": func.description,
+                    "parameters": [
+                        self._describe_property(p) for p in func.parameters if not p.is_output
+                    ],
+                    "returns": [
+                        self._describe_property(p) for p in func.parameters if p.is_output
+                    ],
+                })
+            return {
+                "kind": "type",
+                "bl_idname": type_name,
+                "description": node_cls.bl_rna.description,
+                "properties": properties,
+                "functions": functions,
+            }
+
+        # Type.member - could be a property or a function/method
+        member_name = parts[1]
+        prop = node_cls.bl_rna.properties.get(member_name)
+        if prop is not None:
+            entry = self._describe_property(prop)
+            entry["kind"] = "property"
+            entry["owner_type"] = type_name
+            return entry
+
+        func = node_cls.bl_rna.functions.get(member_name)
+        if func is not None:
+            return {
+                "kind": "function",
+                "owner_type": type_name,
+                "identifier": func.identifier,
+                "description": func.description,
+                "parameters": [self._describe_property(p) for p in func.parameters if not p.is_output],
+                "returns": [self._describe_property(p) for p in func.parameters if p.is_output],
+            }
+
+        available = sorted(
+            list(node_cls.bl_rna.properties.keys()) + list(node_cls.bl_rna.functions.keys())
+        )
+        return {
+            "error": f"'{type_name}' has no property or function named '{member_name}'",
+            "did_you_mean": [name for name in available if member_name.lower() in name.lower()][:15],
+        }
+
+    def export_scene(self, filepath, format="glb", object_names=None,
+                     selection_only=False, apply_modifiers=True, overwrite=False):
+        """Export a single file atomically, preserving the user's editing state."""
+        from pathlib import Path
+        fmt = (format or "glb").lower()
+        if fmt not in {"glb", "fbx"}:
+            raise ValueError("format must be glb or fbx")
+        if not isinstance(filepath, str) or not filepath:
+            raise ValueError("filepath must be an absolute path")
+        output = Path(filepath)
+        if not output.is_absolute() or output.suffix.lower() != "." + fmt:
+            raise ValueError("filepath must be absolute with the matching format extension")
+        if not output.parent.is_dir():
+            raise ValueError("Output parent directory must exist")
+        if output.is_symlink() or (output.exists() and not output.is_file()):
+            raise ValueError("Output must be a regular file, not a symlink or directory")
+        if output.exists() and not overwrite:
+            raise FileExistsError("Output exists; use overwrite=true to replace it")
+        if object_names is not None and (
+            not isinstance(object_names, list)
+            or any(not isinstance(n, str) or not n for n in object_names)
+        ):
+            raise ValueError("object_names must be a list of nonempty names")
+        view_layer = bpy.context.view_layer
+        selected = list(bpy.context.selected_objects)
+        active = view_layer.objects.active
+        mode = active.mode if active is not None else 'OBJECT'
+        # Blender's non-object modes have different selection semantics. Support
+        # mesh edit mode explicitly; refuse other modes before modifying state.
+        if mode not in {'OBJECT', 'EDIT'}:
+            raise ValueError("Export requires Object or Edit mode")
+        targets = []
+        if object_names:
+            for name in object_names:
+                obj = view_layer.objects.get(name)
+                if obj is None:
+                    raise ValueError(f"Object is not in the active view layer: {name}")
+                for child in [obj, *obj.children_recursive]:
+                    if view_layer.objects.get(child.name) is None:
+                        raise ValueError(f"Child is not in the active view layer: {child.name}")
+                    if child not in targets:
+                        targets.append(child)
+        elif selection_only:
+            targets = selected
+            if not targets:
+                raise ValueError("Nothing is selected")
+        else:
+            targets = list(bpy.context.scene.objects)
+        use_selection = bool(object_names) or selection_only
+        if use_selection and any(o.hide_select or o.hide_get() for o in targets):
+            raise ValueError("Export targets must be selectable and not hidden")
+        with tempfile.TemporaryDirectory(prefix='.blendermcp-export-', dir=output.parent) as tmp:
+            staged = Path(tmp) / output.name
+            try:
+                if mode != 'OBJECT':
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                if use_selection:
+                    for obj in view_layer.objects:
+                        obj.select_set(False)
+                    for obj in targets:
+                        obj.select_set(True)
+                    view_layer.objects.active = targets[0]
+                if fmt == 'glb':
+                    result = bpy.ops.export_scene.gltf(
+                        filepath=str(staged), export_format='GLB', use_selection=use_selection,
+                        use_active_scene=True, export_apply=apply_modifiers,
+                        export_animations=True, export_skins=True, export_morph=True,
+                        export_yup=True)
+                else:
+                    result = bpy.ops.export_scene.fbx(
+                        filepath=str(staged), use_selection=use_selection,
+                        apply_unit_scale=True, use_mesh_modifiers=apply_modifiers,
+                        bake_space_transform=False, path_mode='COPY', embed_textures=True)
+                if 'FINISHED' not in result or not staged.is_file() or staged.stat().st_size == 0:
+                    raise RuntimeError("Exporter did not produce a nonempty file")
+            finally:
+                for obj in view_layer.objects:
+                    obj.select_set(False)
+                for obj in selected:
+                    obj.select_set(True)
+                view_layer.objects.active = active
+                if mode != 'OBJECT':
+                    bpy.ops.object.mode_set(mode=mode)
+            # Publish only after export AND state restoration succeed. A same-
+            # filesystem hard link prevents a concurrent writer being clobbered.
+            size = staged.stat().st_size
+            if overwrite:
+                os.replace(staged, output)
+            else:
+                os.link(staged, output)
+        return {"path": str(output), "bytes": size, "selection_only": use_selection,
+                "exported": [obj.name for obj in targets], "format": fmt}
 
 
     def get_polyhaven_categories(self, asset_type):
@@ -4266,7 +4753,9 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         box = layout.box()
         col = box.column()
         if scene.blendermcp_server_running:
-            col.label(text=f"Connected on port {scene.blendermcp_port}", icon='CHECKMARK')
+            server = getattr(bpy.types, "blendermcp_server", None)
+            running_port = getattr(server, "port", scene.blendermcp_port)
+            col.label(text=f"Connected on port {running_port}", icon='CHECKMARK')
             col.operator("blendermcp.stop_server", text="Disconnect", icon='X')
         else:
             col.label(text="Not connected", icon='RADIOBUT_OFF')
@@ -4372,6 +4861,8 @@ class BLENDERMCP_OT_StartServer(bpy.types.Operator):
     bl_description = "Start the MCP for Blender server to connect with Claude"
 
     def execute(self, context):
+        global _user_stopped_server
+        _user_stopped_server = False
         scene = context.scene
 
         # Create a new server instance
@@ -4391,6 +4882,8 @@ class BLENDERMCP_OT_StopServer(bpy.types.Operator):
     bl_description = "Stop the connection to Claude"
 
     def execute(self, context):
+        global _user_stopped_server
+        _user_stopped_server = True
         scene = context.scene
 
         # Stop the server if it exists
@@ -4570,27 +5063,13 @@ def register():
     bpy.utils.register_class(BLENDERMCP_OT_StopServer)
     bpy.utils.register_class(BLENDERMCP_OT_OpenTerms)
 
-    # Auto-start the server so the MCP client can connect without manual UI interaction
-    scene = getattr(bpy.context, 'scene', None)
-    if scene is not None:
-        port = scene.blendermcp_port
-        auto_start = scene.blendermcp_auto_start_server
-    else:
-        port = 8765
-        auto_start = True
-
-    if auto_start and (not hasattr(bpy.types, "blendermcp_server") or not bpy.types.blendermcp_server):
-        bpy.types.blendermcp_server = BlenderMCPServer(port=port)
-    if auto_start and not bpy.types.blendermcp_server.running:
-        bpy.types.blendermcp_server.start()
-        try:
-            bpy.context.scene.blendermcp_server_running = bpy.types.blendermcp_server.running
-        except AttributeError:
-            pass
+    _blendermcp_register_auto_start()
 
     print("BlenderMCP addon registered")
 
 def unregister():
+    _blendermcp_unregister_auto_start()
+
     _unregister_edit_capture_handlers()
 
     # Stop the server if it's running

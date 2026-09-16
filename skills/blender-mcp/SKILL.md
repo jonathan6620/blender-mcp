@@ -18,7 +18,7 @@ assumptions about names, representation, shared data or existing work. Reuse
 known state until an edit, user interaction or reconnect makes it stale.
 
 The fork defaults to port **8765**; respect configured `BLENDER_HOST` and
-`BLENDER_PORT`. Use the server and matching add-on from this fork. Upstream
+`BLENDER_PORT`; CLI `--host`/`--port` override these per connection. Use the server and matching add-on from this fork. Upstream
 `uvx blender-mcp` does not include these fork tools. If tools are missing, check
 both the add-on capabilities and the client's loaded tool list; updating files
 alone does not refresh a running MCP process. Explain when a client reload is
@@ -36,6 +36,8 @@ variables or `*_cli` tools from other Blender MCP implementations exist here.
 
 | Task | Tools and constraints |
 | --- | --- |
+| Inspect unfamiliar nodes or Blender APIs | `describe_node_type` returns properties and mode-dependent sockets; pass property overrides and check warnings, `enabled` and `is_unavailable`. `bpy_api_lookup` reads RNA types, properties, methods and operators. These inspect the installed Blender; dynamic enums can be incomplete. |
+| Export a model | `export_scene` writes GLB or FBX to an absolute path with an existing parent directory. Named objects include descendants. Selection, active object and Object/Edit mode are restored, including on failure. Existing outputs require `overwrite=true`. Export is synchronous. |
 | Inspect or set the render camera | `get_camera`, `set_camera`. A row-major 4×4 world matrix must be a rigid, right-handed transform; local −Z looks forward and +Y points up. Omitted fields stay unchanged. |
 | Preserve a composition | `camera_view` with `save`, `restore`, `list` or `delete`. Named views live in scene data; save the `.blend` to persist them. Existing names require explicit overwrite. |
 | Frame geometry | `frame_objects` takes object names and an orthographic camera. It uses evaluated bounds, preserves rotation and resets camera shifts. It does not change the interactive viewport's orbit centre. |
@@ -51,6 +53,21 @@ Material edits affect every object sharing the material. Attribute edits affect
 all users of the mesh. Inspect sharing when it matters; make a separate copy
 only when the requested edit should affect a single user. Do not invent residue
 attributes or colour semantics: obtain them from the molecular workflow.
+
+## Export and inspect
+
+Use node/API inspection before guessing socket indices, enum values or operator
+arguments. Look nodes up by type rather than localized names. For existing
+Molecular Nodes groups, inspect their actual group interface in the molecular
+workflow: a built-in node-type schema does not describe a particular loaded group.
+Inspect error tracebacks to locate the failing line before changing a script.
+
+GLB is suitable for portable geometry/material previews; FBX is an alternative
+for compatible applications. Keep rigs and shape keys by disabling modifier
+application when needed, and verify the exported file in the receiving tool.
+Export does not encode molecular atom identity or establish biological accuracy;
+retain the molecular manifest and source data separately. Export accepts Object
+or Edit mode; switch other modes deliberately before exporting.
 
 ## Render without blocking the live scene
 

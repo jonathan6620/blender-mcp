@@ -16,14 +16,13 @@ spec = importlib.util.spec_from_file_location(
 addon = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = addon
 spec.loader.exec_module(addon)
-original_start = addon.BlenderMCPServer.start
-addon.BlenderMCPServer.start = lambda self: None
 addon.register()
-addon.BlenderMCPServer.start = original_start
-# Suppress auto-start until the isolated port has been selected.
-server = bpy.types.blendermcp_server
-server.stop()
-server.port = int(os.environ.get("BLENDER_BENCHMARK_PORT", "8876"))
+addon._blendermcp_unregister_auto_start()
+bpy.context.scene.blendermcp_auto_start_server = False
+port = int(os.environ.get("BLENDER_BENCHMARK_PORT", "8876"))
+bpy.context.scene.blendermcp_port = port
+server = addon.BlenderMCPServer(port=port)
+bpy.types.blendermcp_server = server
 server.start()
 bpy.context.scene["_biomolecular_benchmark_fixture"] = os.environ[
     "BLENDER_BENCHMARK_TOKEN"

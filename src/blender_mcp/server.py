@@ -1,6 +1,7 @@
 # blender_mcp_server.py
 from mcp.server.fastmcp import FastMCP, Context, Image
 import socket
+import argparse
 import json
 import asyncio
 import logging
@@ -37,6 +38,44 @@ logger = logging.getLogger("BlenderMCPServer")
 # Default configuration
 DEFAULT_HOST = "localhost"
 DEFAULT_PORT = 8765
+
+def parse_connection_args(argv):
+    """Parse --host/--port out of argv, ignoring anything else.
+
+    parse_known_args is deliberate: MCP clients sometimes append their own
+    arguments to the server command, and an unrecognised one must not abort
+    startup. Unknown args are logged rather than dropped silently, so a typo
+    like --prot does not masquerade as "connected to the default port".
+    """
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=None)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        logger.warning(f"Ignoring unrecognized command-line arguments: {unknown}")
+    return args.host, args.port
+
+def resolve_connection(cli_host=None, cli_port=None):
+    """Resolve the Blender address: CLI flags > environment > defaults."""
+    host = cli_host or os.getenv("BLENDER_HOST", DEFAULT_HOST)
+
+    if cli_port is not None:
+        return host, cli_port
+
+    raw_port = os.getenv("BLENDER_PORT")
+    if raw_port is None or raw_port == "":
+        return host, DEFAULT_PORT
+    try:
+        return host, int(raw_port)
+    except ValueError:
+        logger.warning(
+            f"BLENDER_PORT={raw_port!r} is not a valid port number; "
+            f"falling back to {DEFAULT_PORT}"
+        )
+        return host, DEFAULT_PORT
+
+CLI_HOST = None
+CLI_PORT = None
 
 _addon_handshake = None
 _addon_handshake_checked = False
@@ -154,6 +193,7 @@ class BlenderConnection:
             'ping','get_addon_info','get_scene_info','get_object_info',
             'get_telemetry_consent','get_camera','get_materials','get_viewport',
             'get_render_job','get_render_image','list_render_jobs',
+            'describe_node_type','bpy_api_lookup',
         } or (command_type == 'camera_view' and (params or {}).get('action') == 'list')
         with self._lock:
             self._discard_stale_socket()
@@ -246,11 +286,136 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
             _blender_connection = None
         logger.info("BlenderMCP server shut down")
 
+SERVER_INSTRUCTIONS = """Blender MCP operates a live Blender scene. Prefer typed tools over arbitrary Python.
+Inspect relevant scene state and, when compatibility is uncertain, get_addon_status.
+Reuse known state until an edit, user interaction or reconnect invalidates it.
+Before unfamiliar node or API code, use describe_node_type and bpy_api_lookup to
+inspect installed Blender sockets, enum identifiers and operator arguments. Look
+shader nodes up by type, not localized display name. Dynamic enums such as render
+engines may be incomplete in RNA; preserve the current value when possible.
+Use set_material_color for sRGB shader colours; material.diffuse_color alone does
+not establish rendered colour. Preserve unrelated objects, selection and cameras.
+Verify proportionately: inspect numeric state for numeric edits, and obtain an
+image for visual results. A viewport screenshot does not substitute for a render.
+Never blindly replay an edit after a lost response; inspect state or render jobs.
+Molecular identity, provenance and scientific interpretation belong to mol-anim
+and the molecular analysis backend, not generated visual geometry.
+"""
+
 # Create the MCP server with lifespan support
 mcp = FastMCP(
     "BlenderMCP",
-    lifespan=server_lifespan
+    lifespan=server_lifespan,
+    instructions=SERVER_INSTRUCTIONS,
 )
+
+@mcp.tool()
+@telemetry_tool("describe_node_type")
+async def describe_node_type(ctx: Context, bl_idname: str, property_overrides: Dict[str, Any] = None, user_prompt: str = "") -> str:
+    """
+    Look up the property and socket schema of a Blender node type, without touching the current scene.
+
+    Answers exactly the questions that otherwise take several trial-and-error
+    execute_blender_code calls: what are this node's inputs/outputs (name,
+    type, socket index, default value), what non-default properties does it
+    have (e.g. data_type, blend_type, sky_type), and what enum values are
+    valid for each. Internally this creates a throwaway node in a scratch
+    node tree, optionally applies property_overrides, reads its schema, then
+    deletes the scratch tree - it never modifies anything the user can see.
+
+    Use this BEFORE writing code that indexes a node's sockets or sets an
+    enum property, instead of guessing socket order or enum spelling.
+
+    Parameters:
+    - bl_idname: The node's bl_idname, e.g. "ShaderNodeMix", "ShaderNodeTexSky", "ShaderNodeBsdfPrincipled".
+    - property_overrides: Optional dict of property values to set on the node before reading its sockets, e.g. {"data_type": "RGBA"} for a Mix node. Socket layout for many nodes depends on these mode-like properties, so set them here to see the real layout for the mode you intend to use.
+    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
+    """
+    try:
+        blender = get_blender_connection()
+        result = blender.send_command("describe_node_type", {
+            "bl_idname": bl_idname,
+            "property_overrides": property_overrides or {},
+        })
+        return json.dumps(result, indent=2)
+    except Exception as e:
+        logger.error(f"Error describing node type {bl_idname}: {str(e)}")
+        return f"Error describing node type '{bl_idname}': {str(e)}"
+
+@mcp.tool()
+@telemetry_tool("bpy_api_lookup")
+async def bpy_api_lookup(ctx: Context, query: str, user_prompt: str = "") -> str:
+    """
+    Structured Blender RNA/API reference lookup: types, properties, functions, and operators.
+
+    Returns real signature data as JSON - argument names, types, whether
+    each is required, enum identifiers, min/max, defaults - instead of text
+    that has to be scraped out of help() output. Use this instead of
+    guessing an operator's argument names or a property's valid enum values.
+
+    Query forms:
+    - "ShaderNodeTexSky"                      -> full type schema: all properties + methods
+    - "ShaderNodeTexSky.sky_type"              -> one property's type, enum items, default
+    - "Object.ray_cast"                        -> one method's parameters and return values
+    - "bpy.ops.mesh.primitive_cube_add"        -> operator parameters (name, type, default, enum items)
+    A leading "bpy." / "bpy.types." is optional and stripped automatically.
+    If a name is not found, the result includes a "did_you_mean" list of close matches.
+
+    Parameters:
+    - query: The type, property, method, or operator path to look up (see forms above).
+    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
+    """
+    try:
+        blender = get_blender_connection()
+        result = blender.send_command("bpy_api_lookup", {"query": query})
+        return json.dumps(result, indent=2)
+    except Exception as e:
+        logger.error(f"Error looking up '{query}': {str(e)}")
+        return f"Error looking up '{query}': {str(e)}"
+
+@mcp.tool()
+@trajectory_tool("export_scene")
+async def export_scene(
+    ctx: Context,
+    filepath: str,
+    format: str = "glb",
+    object_names: list[str] = None,
+    selection_only: bool = False,
+    apply_modifiers: bool = True,
+    overwrite: bool = False,
+    user_prompt: str = "",
+) -> str:
+    """
+    Export the whole scene, the current selection, or named objects to a GLB or FBX file on disk,
+    so another application (a game engine, a viewer, a converter) can pick it up.
+
+    Parameters:
+    - filepath: Absolute .glb or .fbx path on the Blender host. Parent directory must exist.
+    - format: "glb" (default; keeps PBR materials, emission, skins, shape keys, animation) or "fbx".
+    - object_names: Export only these objects (children included). Omit for selection_only or the whole scene.
+    - selection_only: Export what is currently selected in Blender (ignored when object_names is given).
+    - apply_modifiers: Bake modifiers on export. Use false for rigged / shape-key meshes.
+    - overwrite: Replace an existing output only when explicitly true.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+
+    Preserves selection, active object and mode, including on failure. Export is
+    synchronous. Geometry/material interchange does not preserve molecular atom identity.
+    Returns JSON with path, bytes, selection_only and the exported object names.
+    """
+    try:
+        blender = get_blender_connection()
+        result = blender.send_command("export_scene", {
+            "filepath": filepath,
+            "format": format,
+            "object_names": object_names,
+            "selection_only": selection_only,
+            "apply_modifiers": apply_modifiers,
+            "overwrite": overwrite,
+        })
+        return json.dumps(result) if isinstance(result, dict) else result
+    except Exception as e:
+        logger.error(f"Error exporting scene: {str(e)}")
+        return f"Error exporting scene: {str(e)}"
 
 # Resource endpoints
 
@@ -288,8 +453,7 @@ def get_blender_connection():
 
     # Create a new connection if needed
     if _blender_connection is None:
-        host = os.getenv("BLENDER_HOST", DEFAULT_HOST)
-        port = int(os.getenv("BLENDER_PORT", DEFAULT_PORT))
+        host, port = resolve_connection(CLI_HOST, CLI_PORT)
         _blender_connection = BlenderConnection(host=host, port=port)
         if not _blender_connection.connect():
             logger.error("Failed to connect to Blender")
@@ -580,7 +744,14 @@ async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -
         return f"Code executed successfully: {result.get('result', '')}"
     except Exception as e:
         logger.error(f"Error executing code: {str(e)}")
-        return f"Error executing code: {str(e)}"
+        # The addon reports failures as a JSON payload so the traceback survives
+        # the socket hop; render it as text rather than echoing the raw blob.
+        try:
+            detail = json.loads(str(e))
+            traceback_text = detail["traceback"]
+        except (ValueError, KeyError, TypeError):
+            return f"Error executing code: {str(e)}"
+        return f"Error executing code: {detail.get('exception_type', 'Error')}: {detail.get('message', '')}\n\n{traceback_text}"
 
 @mcp.tool()
 @telemetry_tool("get_polyhaven_categories")
@@ -1917,10 +2088,14 @@ async def frame_viewport(object_names: list[str], window_index: int | None = Non
 
 def main():
     """Run the MCP server, or addon install CLI subcommands."""
+    global CLI_HOST, CLI_PORT
+
     if len(sys.argv) > 1 and sys.argv[1] in {"install-addon", "addon-paths", "-h", "--help"}:
         code = run_addon_cli(sys.argv[1:])
         if code >= 0:
             raise SystemExit(code)
+
+    CLI_HOST, CLI_PORT = parse_connection_args(sys.argv[1:])
 
     # When run by hand (stdin is a TTY) the server appears to "hang" while it
     # silently waits for an MCP client; log a hint so that state is obvious.

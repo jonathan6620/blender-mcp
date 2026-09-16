@@ -20,7 +20,7 @@ from pathlib import Path
 logger = logging.getLogger("BlenderMCPServer")
 
 # Must match ADDON_PROTOCOL_VERSION in addon.py / bundled/addon.py
-EXPECTED_ADDON_PROTOCOL_VERSION = 5
+EXPECTED_ADDON_PROTOCOL_VERSION = 6
 
 _ADDON_MARKER = 'bl_info = {\n    "name": "MCP for Blender"'
 _INSTALLED_FILENAME = "blender_mcp.py"
@@ -453,6 +453,8 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="blender-mcp",
         description="MCP for Blender server and addon installer",
+        epilog="Server: blender-mcp [--host HOST] [--port PORT]. "
+        "CLI flags override BLENDER_HOST/BLENDER_PORT; default localhost:8765.",
     )
     sub = parser.add_subparsers(dest="command")
 
