@@ -1,3 +1,4 @@
 interface:
   display_name: "Blender MCP"
   short_description: "Operate Blender scenes, cameras, colours and renders"
+  default_prompt: "Use $blender-mcp to inspect, edit, render, and verify this Blender scene."
