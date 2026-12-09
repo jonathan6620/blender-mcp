@@ -9,6 +9,9 @@ https://github.com/ahujasid/blender-mcp.
   `DISABLE_TELEMETRY=true`.
 - Install the server from this checkout, not the upstream PyPI release:
   `uv --directory /Users/jward/code/blender-mcp run --frozen blender-mcp`.
+  For Google Antigravity (`agy`), register from the cloned repo directory with:
+  `agy mcp add blender -- uv --directory "$(pwd)" run --frozen blender-mcp`
+  (writes to `~/.gemini/config/mcp_config.json`; verify with `agy mcp list`).
 - Install the matching add-on using that same command followed by `install-addon`.
 
 Keep `addon.py` and the bundled copy in sync when making changes.
@@ -98,7 +101,10 @@ limitations. Molecular interpretation and paper-fitting methods remain outside
 this general Blender skill.
 
 To make it discoverable, copy or symlink the **whole `skills/blender-mcp` folder**
-into your agent's supported skill directory, then reload its skill discovery.
+into your agent's supported skill directory (`~/.agents/skills/blender-mcp` for
+Codex, `~/.claude/skills/blender-mcp` for Claude Code, and
+`~/.gemini/config/skills/blender-mcp` for Google Antigravity `agy` CLI/App/IDE),
+then reload its skill discovery.
 Preserve the relative references, UI metadata and license. Bundling it in this
 repository does not automatically install it into an agent or expose it over
 MCP. Use it with this fork's server and matching add-on; the upstream PyPI
